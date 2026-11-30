@@ -398,10 +398,14 @@ public class AmbilightController : ControllerBase
             // Trigger the task using the task manager
             taskManager.Execute(extractionTask, new MediaBrowser.Model.Tasks.TaskOptions());
 
+            var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            var message = ExtractionWindow.IsOpen(config, DateTime.Now)
+                ? "Extraction task started. Check Jellyfin Dashboard > Scheduled Tasks for progress."
+                : $"Extraction task started: videos will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
             return Accepted(new AmbilightExtractAllResponse
             {
                 QueuedCount = -1, // Unknown at this point, task will count during execution
-                Message = "Extraction task started. Check Jellyfin Dashboard > Scheduled Tasks for progress."
+                Message = message
             });
         }
         catch (Exception ex)

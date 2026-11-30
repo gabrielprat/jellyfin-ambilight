@@ -22,6 +22,16 @@ namespace Jellyfin.Plugin.Ambilight
         public int MaxConcurrentExtractions { get; set; } = 1;
         public string HardwareAcceleration { get; set; } = "auto"; // "auto", "none", "vaapi", "qsv", "cuda", "videotoolbox", "d3d11va"
         public bool AllowCpuFallback { get; set; } = true; // with a specific GPU backend, extract on the CPU when the GPU fails
+
+        /// <summary>
+        /// When enabled, queued extractions (new items, "Extract All Pending") only start between
+        /// <see cref="ExtractionWindowStart"/> and <see cref="ExtractionWindowEnd"/> (server local time,
+        /// "HH:mm"; the window may cross midnight). A running extraction is finished when the window
+        /// closes. Extracting a single item from the Extraction Manager starts immediately.
+        /// </summary>
+        public bool ExtractionWindowEnabled { get; set; } = false;
+        public string ExtractionWindowStart { get; set; } = "00:00";
+        public string ExtractionWindowEnd { get; set; } = "06:00";
         
         // WLED Device Mappings
         public string DeviceMatchField { get; set; } = "DeviceName";

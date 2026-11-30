@@ -67,6 +67,25 @@ the Free Software Foundation, either version 3 of the License, or
                         <div class="fieldDescription">Number of videos to extract simultaneously. Increase for faster extraction on powerful CPUs. Default is 1.</div>
                     </div>
 
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="ExtractionWindowEnabled" type="checkbox" is="emby-checkbox" />
+                            <span>Only extract during a time window</span>
+                        </label>
+                        <div class="fieldDescription">Queued extractions (newly added items and 'Extract All Pending') only start between these times, in the server's time zone, e.g. at night. An extraction still running when the window closes is finished; the next ones wait for the next window. The Extract button of a single video in the Extraction Manager starts it immediately.</div>
+                    </div>
+                    <div id="extractionWindowTimes" style="display: flex; gap: 1em; flex-wrap: wrap;">
+                        <div class="inputContainer" style="flex: 1; min-width: 10em;">
+                            <label class="inputLabel inputLabelUnfocused" for="ExtractionWindowStart">From</label>
+                            <input id="ExtractionWindowStart" type="time" is="emby-input" />
+                        </div>
+                        <div class="inputContainer" style="flex: 1; min-width: 10em;">
+                            <label class="inputLabel inputLabelUnfocused" for="ExtractionWindowEnd">To</label>
+                            <input id="ExtractionWindowEnd" type="time" is="emby-input" />
+                            <div class="fieldDescription">The window may cross midnight (e.g. 22:00 to 06:00). The same time in both fields means the whole day.</div>
+                        </div>
+                    </div>
+
                     <div class="selectContainer">
                         <label class="selectLabel">Excluded libraries</label>
                         <div id="ExcludedLibraries" style="margin-top: 0.5em; margin-bottom: 0.5em;">
@@ -347,6 +366,10 @@ the Free Software Foundation, either version 3 of the License, or
                         AmbilightConfig.currentConfig = config;
                         document.querySelector('#ExtractNewlyAddedItems').checked = config.ExtractNewlyAddedItems !== false;
                         document.querySelector('#ExtractionPriority').value = config.ExtractionPriority || 'newest_first';
+                        document.querySelector('#ExtractionWindowEnabled').checked = config.ExtractionWindowEnabled === true;
+                        document.querySelector('#ExtractionWindowStart').value = config.ExtractionWindowStart || '00:00';
+                        document.querySelector('#ExtractionWindowEnd').value = config.ExtractionWindowEnd || '06:00';
+                        document.querySelector('#extractionWindowTimes').style.display = config.ExtractionWindowEnabled === true ? 'flex' : 'none';
                         document.querySelector('#MaxConcurrentExtractions').value = config.MaxConcurrentExtractions || 1;
                         document.querySelector('#HardwareAcceleration').value = config.HardwareAcceleration || 'auto';
                         document.querySelector('#AllowCpuFallback').checked = config.AllowCpuFallback !== false;
@@ -385,6 +408,9 @@ the Free Software Foundation, either version 3 of the License, or
                 ApiClient.getPluginConfiguration(AmbilightConfig.pluginUniqueId).then(function (config) {
                     config.ExtractNewlyAddedItems = document.querySelector('#ExtractNewlyAddedItems').checked;
                     config.ExtractionPriority = document.querySelector('#ExtractionPriority').value;
+                    config.ExtractionWindowEnabled = document.querySelector('#ExtractionWindowEnabled').checked;
+                    config.ExtractionWindowStart = document.querySelector('#ExtractionWindowStart').value || '00:00';
+                    config.ExtractionWindowEnd = document.querySelector('#ExtractionWindowEnd').value || '06:00';
                     config.MaxConcurrentExtractions = parseInt(document.querySelector('#MaxConcurrentExtractions').value) || 1;
                     config.HardwareAcceleration = document.querySelector('#HardwareAcceleration').value || 'auto';
                     config.AllowCpuFallback = document.querySelector('#AllowCpuFallback').checked;
@@ -888,6 +914,10 @@ the Free Software Foundation, either version 3 of the License, or
                 
                 return mappings;
             }
+
+            document.getElementById('ExtractionWindowEnabled').addEventListener('change', function (e) {
+                document.getElementById('extractionWindowTimes').style.display = e.target.checked ? 'flex' : 'none';
+            });
 
             // Tab switching
             document.getElementById('tabSelector').addEventListener('change', function(e) {
