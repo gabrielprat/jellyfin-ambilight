@@ -2242,7 +2242,7 @@ the Free Software Foundation, either version 3 of the License, or
                 if (action === 'remove') {
                     request = ApiClient.ajax({ type: 'DELETE', url: ApiClient.getUrl('Ambilight/Queue/' + id) });
                 } else if (action === 'stop') {
-                    request = fetch('/Ambilight/Extract/' + id + '/Cancel', { method: 'POST', credentials: 'include' });
+                    request = ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('Ambilight/Extract/' + id + '/Cancel') });
                 } else {
                     var count = q ? (q.Queued || []).length : 0;
                     var position = action === 'top' ? 0 : action === 'bottom' ? count - 1 : action === 'up' ? index - 1 : index + 1;
