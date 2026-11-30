@@ -132,6 +132,7 @@ Controls how and when the plugin processes videos:
 
 - **Extract newly added items** - Automatically extract ambilight data when new videos are added to your libraries
 - **Extraction priority** - Order in which videos are processed (newest first, oldest first, alphabetical, or movies newest first)
+- **Only extract during a time window** - Queued extractions only start between two times of day (server time, may cross midnight, e.g. 00:00 to 06:00). A running extraction is finished when the window closes; the Extract button of a single video ignores the window
 - **Excluded libraries** - Select which Jellyfin libraries to skip during extraction
 - **Hardware acceleration** - Choose hardware-accelerated video decoding for faster extraction. 'Auto' (recommended) uses CPU decoding - most compatible. Select specific hardware (VAAPI, Intel Quick Sync, NVIDIA CUDA, VideoToolbox) only if your system supports it
 

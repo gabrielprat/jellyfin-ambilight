@@ -20,6 +20,16 @@ namespace Jellyfin.Plugin.Ambilight
         public string ExtractionPriority { get; set; } = "newest_first";
         public bool ExtractNewlyAddedItems { get; set; } = true;
         public int MaxConcurrentExtractions { get; set; } = 1;
+
+        /// <summary>
+        /// When enabled, queued extractions (new items, "Extract All Pending") only start between
+        /// <see cref="ExtractionWindowStart"/> and <see cref="ExtractionWindowEnd"/> (server local time,
+        /// "HH:mm"; the window may cross midnight). A running extraction is finished when the window
+        /// closes. Extracting a single item from the Extraction Manager starts immediately.
+        /// </summary>
+        public bool ExtractionWindowEnabled { get; set; } = false;
+        public string ExtractionWindowStart { get; set; } = "00:00";
+        public string ExtractionWindowEnd { get; set; } = "06:00";
         public string HardwareAcceleration { get; set; } = "auto"; // "auto", "none", "vaapi", "qsv", "cuda", "videotoolbox"
         
         // WLED Device Mappings
