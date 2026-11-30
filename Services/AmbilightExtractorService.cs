@@ -252,10 +252,14 @@ public class AmbilightExtractorService
     /// <summary>
     /// Runs the in-process extractor for a single item.
     /// </summary>
-    public async Task RunExtractorForItemAsync(AmbilightItem item, CancellationToken cancellationToken)
+    /// <param name="item">Item to extract.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="ignoreWindow">Start even outside the extraction window (single item started by the user).</param>
+    public async Task RunExtractorForItemAsync(AmbilightItem item, CancellationToken cancellationToken, bool ignoreWindow = false)
     {
         var maxConcurrent = Config.MaxConcurrentExtractions > 0 ? Config.MaxConcurrentExtractions : 1;
         var loggedWait = false;
+        var loggedWindowWait = false;
         var incrementedActive = false;
         
         // Link the provided token with our own token so we can cancel specific items
@@ -267,6 +271,23 @@ public class AmbilightExtractorService
             while (true)
         {
             linkedCts.Token.ThrowIfCancellationRequested();
+
+                // Outside the extraction window, wait for it to open. This is checked only before
+                // starting, so an extraction running when the window closes is finished.
+                if (!ignoreWindow && !ExtractionWindow.IsOpen(Config, DateTime.Now))
+                {
+                    if (!loggedWindowWait)
+                    {
+                        _logger.LogInformation("[Ambilight] Outside the extraction window ({Window}); {ItemName} waits for it to open", ExtractionWindow.Describe(Config), item.Name);
+                        item.ExtractionStatus = "queued";
+                        _storage.SaveOrUpdateItem(item);
+                        loggedWindowWait = true;
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(30), linkedCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+
                 lock (_concurrencyLock)
                 {
                     if (_activeExtractions < maxConcurrent)

@@ -6,6 +6,7 @@ All notable changes to the Jellyfin Ambilight Plugin will be documented in this 
 
 ### Added
 - Added support to reverse the layout of the LEDs. This can help if installation is in counterclockwise
+- **Extraction time window** - New option **Only extract during a time window** (e.g. 00:00 to 06:00, server time; the window may cross midnight). Queued extractions (newly added items and 'Extract All Pending') only start inside the window; an extraction still running when it closes is finished, and the next ones wait for the next window. Extracting a single video from the Extraction Manager still starts immediately. Off by default.
 
 ## [2.5.0] - 2026-07-27
 

@@ -170,8 +170,8 @@ public class AmbilightEntryPoint : IHostedService
 
             _storage.SaveOrUpdateItem(ambiItem);
 
-            // Run extraction
-            await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None);
+            // Run extraction now: a single item started by the user ignores the extraction window.
+            await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None, ignoreWindow: true);
         }
         catch (Exception ex)
         {
