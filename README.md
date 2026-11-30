@@ -133,7 +133,9 @@ Controls how and when the plugin processes videos:
 - **Extract newly added items** - Automatically extract ambilight data when new videos are added to your libraries
 - **Extraction priority** - Order in which videos are processed (newest first, oldest first, alphabetical, or movies newest first)
 - **Excluded libraries** - Select which Jellyfin libraries to skip during extraction
-- **Hardware acceleration** - Choose hardware-accelerated video decoding for faster extraction. 'Auto' (recommended) uses CPU decoding - most compatible. Select specific hardware (VAAPI, Intel Quick Sync, NVIDIA CUDA, VideoToolbox) only if your system supports it
+- **Hardware acceleration** - How videos are decoded and downscaled during extraction. With a GPU method, both the decode and the downscale to 320×180 run on the GPU and only the small frame is copied back, which is 3 to 5 times faster than CPU downscaling on 1080p/4K sources. 'Auto' (recommended) checks every GPU method available on the machine (VAAPI, CUDA, Quick Sync on Linux; CUDA, Quick Sync on Windows; VideoToolbox on macOS) with a few seconds of the first video of each kind, compares the LED colors with a CPU decode, and keeps the fastest method that gives the same colors — or the CPU when it is faster (a many-core CPU can beat a GPU decoder on 1080p H.264). A specific method is checked the same way and falls back to GPU-decode-only, then to the CPU (unless disabled), when it fails. The method used is logged and shown in the Extraction Manager.
+- **Fall back to the CPU when the GPU fails** - With a specific hardware method, extract on the CPU instead of marking the item as failed (default: on)
+- **Detect best extraction method** - Measures every method available on the machine, whatever the setting, on one video of each kind in your libraries, and shows the speed of each method, the fastest one, the one used with your setting and the expected extraction speed. The setting then only picks among these measurements. The Extraction Manager uses them to estimate the extraction time of each pending video and of all of them
 
 **Extraction LED Configuration:**
 

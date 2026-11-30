@@ -317,13 +317,14 @@ public class AmbilightExtractorService
                 _storage.UpdateExtractionProgress(item.Id, progress.current, progress.total);
             });
 
-            var ok = await _extractorCore.ExtractAsync(item.FilePath, binPath, linkedCts.Token, progressCallback).ConfigureAwait(false);
+            var outcome = await _extractorCore.ExtractAsync(item.FilePath, binPath, linkedCts.Token, progressCallback).ConfigureAwait(false);
 
-            if (ok && File.Exists(binPath))
+            if (outcome.Success && File.Exists(binPath))
             {
                 item.ExtractionStatus = "completed";
                 item.ExtractionError = null;
                 item.BinaryFormat = "amb3";
+                item.ExtractionBackend = outcome.Backend;
                 if (Config.Debug)
                 {
                     _logger.LogInformation("[Ambilight] Extraction completed for {ItemName}", item.Name);

@@ -20,7 +20,8 @@ namespace Jellyfin.Plugin.Ambilight
         public string ExtractionPriority { get; set; } = "newest_first";
         public bool ExtractNewlyAddedItems { get; set; } = true;
         public int MaxConcurrentExtractions { get; set; } = 1;
-        public string HardwareAcceleration { get; set; } = "auto"; // "auto", "none", "vaapi", "qsv", "cuda", "videotoolbox"
+        public string HardwareAcceleration { get; set; } = "auto"; // "auto", "none", "vaapi", "qsv", "cuda", "videotoolbox", "d3d11va"
+        public bool AllowCpuFallback { get; set; } = true; // with a specific GPU backend, extract on the CPU when the GPU fails
         
         // WLED Device Mappings
         public string DeviceMatchField { get; set; } = "DeviceName";
