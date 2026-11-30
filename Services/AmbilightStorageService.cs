@@ -277,6 +277,11 @@ public class AmbilightItem
     /// Binary format version: "amb2" or "amb3". Null for pre-existing files.
     /// </summary>
     public string? BinaryFormat { get; set; }
+    /// <summary>
+    /// How the video was decoded and downscaled for the last successful extraction
+    /// (e.g. "VAAPI (GPU decode + scale)" or "CPU"). Null for files extracted by older versions.
+    /// </summary>
+    public string? ExtractionBackend { get; set; }
 }
 
 public class StorageStatistics

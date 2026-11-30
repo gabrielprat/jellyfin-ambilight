@@ -14,8 +14,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Ambilight.Services;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -35,6 +37,7 @@ public class AmbilightEntryPoint : IHostedService
     private readonly ILibraryManager _libraryManager;
     private readonly ISessionManager _sessionManager;
     private readonly IApplicationPaths _appPaths;
+    private readonly IServerConfigurationManager _serverConfig;
 
     private readonly PluginConfiguration _config;
 
@@ -48,22 +51,50 @@ public class AmbilightEntryPoint : IHostedService
     
     public AmbilightStorageService? Storage => _storage;
 
+    /// <summary>The extraction queue, for estimates of pending work.</summary>
+    public AmbilightExtractorService? Extractor => _extractor;
+
+    /// <summary>The extractor, for the hardware check endpoints.</summary>
+    public AmbilightInProcessExtractor? ExtractorCore { get; private set; }
+
+    /// <summary>Cancelled when the server stops.</summary>
+    public CancellationToken ShutdownToken => _cts?.Token ?? CancellationToken.None;
+
     public AmbilightEntryPoint(
         ILogger<AmbilightEntryPoint> logger,
         ILoggerFactory loggerFactory,
         ILibraryManager libraryManager,
         ISessionManager sessionManager,
-        IApplicationPaths appPaths)
+        IApplicationPaths appPaths,
+        IServerConfigurationManager serverConfig)
     {
         _logger = logger;
         _loggerFactory = loggerFactory;
         _libraryManager = libraryManager;
         _sessionManager = sessionManager;
         _appPaths = appPaths;
+        _serverConfig = serverConfig;
         _config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
     }
 
     private PluginConfiguration Config => Plugin.Instance?.Configuration ?? _config;
+
+    /// <summary>
+    /// Render nodes set in Jellyfin's own transcoding settings (VAAPI device, QSV device), so that the
+    /// extractor uses the same GPU as Jellyfin when a machine has several.
+    /// </summary>
+    private IReadOnlyList<string> GetJellyfinRenderNodes()
+    {
+        if (_serverConfig.GetConfiguration("encoding") is not EncodingOptions encoding)
+        {
+            return Array.Empty<string>();
+        }
+
+        return new[] { encoding.VaapiDevice, encoding.QsvDevice }
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(d => d!)
+            .ToArray();
+    }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -82,7 +113,8 @@ public class AmbilightEntryPoint : IHostedService
         _storage = new AmbilightStorageService(storageLogger, _config);
         _storage.CleanupStuckExtractions();
         
-        var extractorCore = new AmbilightInProcessExtractor(extractorCoreLogger, _config);
+        var extractorCore = new AmbilightInProcessExtractor(extractorCoreLogger, _config, GetJellyfinRenderNodes);
+        ExtractorCore = extractorCore;
         _extractor = new AmbilightExtractorService(extractorLogger, _libraryManager, _storage, _config, extractorCore);
         _playback = new AmbilightPlaybackService(playbackLogger, _sessionManager, _libraryManager, _storage, _config);
 

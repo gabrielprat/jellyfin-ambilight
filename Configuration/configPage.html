@@ -84,8 +84,32 @@ the Free Software Foundation, either version 3 of the License, or
                             <option value="qsv">Intel Quick Sync</option>
                             <option value="cuda">NVIDIA CUDA</option>
                             <option value="videotoolbox">VideoToolbox (Apple Silicon/macOS)</option>
+                            <option value="d3d11va">D3D11VA (Windows, decode only)</option>
                         </select>
-                        <div class="fieldDescription">Hardware-accelerated video decoding for faster extraction. 'Auto' uses CPU decoding with automatic fallback - most compatible. Select specific hardware only if you know your system supports it.</div>
+                        <div class="fieldDescription">How videos are decoded and downscaled during extraction. 'Auto' checks each GPU method available on this machine with a few seconds of the first video of each kind (codec, bit depth, resolution), compares the colors with a CPU decode and keeps the fastest method that gives the same result; the CPU is used when no GPU method works or when it is faster. A specific method is checked the same way. The method used for each item is shown in the Extraction Manager (hover the Logic column).</div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="AllowCpuFallback" type="checkbox" is="emby-checkbox" />
+                            <span>Fall back to the CPU when the GPU fails</span>
+                        </label>
+                        <div class="fieldDescription">With a specific hardware method selected, extract on the CPU when the GPU cannot decode a video instead of marking it as failed. 'Auto' always falls back to the CPU.</div>
+                    </div>
+
+                    <div id="hardwareCheckSection" style="margin: 0.5em 0 2em 0;">
+                        <div style="display: flex; gap: 1em; align-items: center; flex-wrap: wrap;">
+                            <button id="btnDetectHardware" is="emby-button" type="button" class="raised">
+                                <span class="material-icons" style="vertical-align: middle;">speed</span>
+                                Detect best extraction method
+                            </button>
+                            <span id="hardwareCheckStatus" class="fieldDescription"></span>
+                        </div>
+                        <div class="fieldDescription">Times every hardware acceleration method available on this server (whatever the setting above) on one video of each kind (codec, bit depth, resolution, HDR/SDR) from your libraries, and compares its colors with a CPU decode. Takes a few seconds per method and kind of video. This also happens automatically, once per kind, at the first extraction; the results are kept across restarts and the setting above then picks among them, so changing it needs no new check.</div>
+                        <details id="hardwareCheckDetails" style="margin-top: 1em;">
+                            <summary style="cursor: pointer;">Measured speeds by kind of video <span id="hardwareCheckSummary" style="color: #9ca3af;"></span></summary>
+                            <div id="hardwareCheckResults" style="margin-top: 0.5em;"></div>
+                        </details>
                     </div>
 
                     <h3 style="margin-top: 2em; margin-bottom: 1em; font-size: 1.1em; font-weight: 500;">Extraction LED Configuration</h3>
@@ -267,11 +291,22 @@ the Free Software Foundation, either version 3 of the License, or
                             <span class="material-icons" style="color: #ef4444; vertical-align: middle;">error</span>
                             <span id="statsFailed">0</span> Failed
                         </div>
-                        <div style="padding: 0.5em; margin-left: auto; white-space: nowrap;">
-                            Total disk space used by binaries:
-                            <strong id="statsBinaryDiskUsage">0 MB</strong>
+                        <div style="padding: 0.5em;" title="Estimated time to extract the pending videos shown (type and search filters applied) with the current settings, one at a time. Kinds of video not measured yet are not counted: use 'Detect best extraction method' in Settings.">
+                            <span class="material-icons" style="vertical-align: middle;">schedule</span>
+                            Pending extraction time: <strong id="statsEstimate">-</strong>
+                        </div>
+                        <div style="padding: 0.5em; margin-left: auto; white-space: nowrap; text-align: right;">
+                            <div title="Size of the ambilight files of the extracted videos shown (type and search filters applied).">
+                                Disk space used by binaries:
+                                <strong id="statsBinaryDiskUsage">0 MB</strong>
+                            </div>
+                            <div id="statsPendingDiskWrapper" title="">
+                                Estimated disk space for pending:
+                                <strong id="statsPendingDisk">-</strong>
+                            </div>
                         </div>
                     </div>
+                    <div id="statsFilterNote" class="fieldDescription" style="display: none; margin-top: -0.75em; margin-bottom: 1em;"></div>
 
                     <div id="loadingMessage" style="text-align: center; padding: 2em;">
                         <p>Loading library...</p>
@@ -287,6 +322,7 @@ the Free Software Foundation, either version 3 of the License, or
                                     <th>Format</th>
                                     <th>Logic</th>
                                     <th>Size</th>
+                                    <th title="Estimated extraction time with the current settings">Est. time</th>
                                     <th>Action</th>
                                 </tr>
                             </thead>
@@ -313,6 +349,8 @@ the Free Software Foundation, either version 3 of the License, or
                         document.querySelector('#ExtractionPriority').value = config.ExtractionPriority || 'newest_first';
                         document.querySelector('#MaxConcurrentExtractions').value = config.MaxConcurrentExtractions || 1;
                         document.querySelector('#HardwareAcceleration').value = config.HardwareAcceleration || 'auto';
+                        document.querySelector('#AllowCpuFallback').checked = config.AllowCpuFallback !== false;
+                        loadHardwareCheck();
                         document.querySelector('#AmbilightDataFolder').value = config.AmbilightDataFolder || '/data/ambilight';
                         document.querySelector('#AmbilightSmoothSeconds').value = (config.AmbilightSmoothSeconds != null ? config.AmbilightSmoothSeconds : 0.06);
                         document.querySelector('#Debug').checked = config.Debug === true;
@@ -349,6 +387,7 @@ the Free Software Foundation, either version 3 of the License, or
                     config.ExtractionPriority = document.querySelector('#ExtractionPriority').value;
                     config.MaxConcurrentExtractions = parseInt(document.querySelector('#MaxConcurrentExtractions').value) || 1;
                     config.HardwareAcceleration = document.querySelector('#HardwareAcceleration').value || 'auto';
+                    config.AllowCpuFallback = document.querySelector('#AllowCpuFallback').checked;
                     config.AmbilightDataFolder = document.querySelector('#AmbilightDataFolder').value || '/data/ambilight';
                     config.AmbilightSmoothSeconds = parseFloat(document.querySelector('#AmbilightSmoothSeconds').value || '0.06');
                     config.Debug = document.querySelector('#Debug').checked === true;
@@ -978,7 +1017,7 @@ the Free Software Foundation, either version 3 of the License, or
                     // Clear extracting flags for items that have finished (either extracted or failed)
                     allVideos.forEach(function (video) {
                         var status = video.ambilightStatus;
-                        if (status && (status.HasBinary || status.error)) {
+                        if (status && (status.HasBinary || status.ExtractionStatus === 'failed')) {
                             if (extractingIds[video.Id]) {
                                 delete extractingIds[video.Id];
                             }
@@ -1019,25 +1058,256 @@ the Free Software Foundation, either version 3 of the License, or
                 return (bytes / oneMb).toFixed(2) + ' MB';
             }
 
-            function updateStatistics() {
-                const extracted = allVideos.filter(v => v.ambilightStatus?.HasBinary).length;
-                const failed = allVideos.filter(v => v.ambilightStatus?.ExtractionStatus === 'failed').length;
-                const pending = allVideos.length - extracted - failed;
-                const totalBinaryBytes = allVideos.reduce(function(sum, video) {
-                    const status = video.ambilightStatus;
-                    if (!status || !status.HasBinary) {
-                        return sum;
-                    }
+            // 'extracted' (a file exists), 'failed' (last extraction failed, no file) or 'pending'
+            // (not extracted yet, including queued and extracting).
+            function ambilightState(video) {
+                var status = video.ambilightStatus;
+                if (status && status.HasBinary) return 'extracted';
+                if (status && status.ExtractionStatus === 'failed') return 'failed';
+                return 'pending';
+            }
 
-                    const size = Number(status.BinarySize);
-                    return sum + (Number.isFinite(size) && size > 0 ? size : 0);
-                }, 0);
+            function runtimeSeconds(video) {
+                var ticks = Number(video.RunTimeTicks);
+                return Number.isFinite(ticks) && ticks > 0 ? ticks / 1e7 : 0;
+            }
+
+            function matchesFilters(video, ignoreStatus) {
+                var type = video.Type || '';
+                if (currentTypeFilter === 'series' && type !== 'Episode') return false;
+                if (currentTypeFilter === 'movies' && type === 'Episode') return false;
+
+                if (currentFilter) {
+                    var searchLower = currentFilter.toLowerCase();
+                    var matchesName = (video.Name || '').toLowerCase().indexOf(searchLower) !== -1;
+                    var matchesSeries = (video.SeriesName || '').toLowerCase().indexOf(searchLower) !== -1;
+                    if (!matchesName && !matchesSeries) {
+                        return false;
+                    }
+                }
+
+                if (!ignoreStatus && currentStatusFilter !== 'all' && ambilightState(video) !== currentStatusFilter) {
+                    return false;
+                }
+
+                return true;
+            }
+
+            function binarySize(video) {
+                var size = Number(video.ambilightStatus && video.ambilightStatus.BinarySize);
+                return Number.isFinite(size) && size > 0 ? size : 0;
+            }
+
+            // Statistics follow the type and search filters (not the status filter, which would leave only
+            // one non-zero counter).
+            function updateStatistics() {
+                var shown = allVideos.filter(function (v) { return matchesFilters(v, true); });
+                var extracted = 0, failed = 0, pending = 0, usedBytes = 0;
+                var pendingSeconds = 0, pendingRuntime = 0, pendingWithEstimate = 0, pendingWithoutRuntime = 0;
+                shown.forEach(function (video) {
+                    var state = ambilightState(video);
+                    if (state === 'extracted') {
+                        extracted++;
+                        usedBytes += binarySize(video);
+                    } else if (state === 'failed') {
+                        failed++;
+                    } else {
+                        pending++;
+                        var status = video.ambilightStatus;
+                        if (status && status.EstimatedExtractionSeconds != null) {
+                            var est = status.EstimatedExtractionSeconds;
+                            if (status.ExtractionStatus === 'extracting' && status.ExtractionFramesTotal > 0) {
+                                est *= Math.max(0, 1 - status.ExtractionFramesCurrent / status.ExtractionFramesTotal);
+                            }
+                            pendingSeconds += est;
+                            pendingWithEstimate++;
+                        }
+                        var runtime = runtimeSeconds(video);
+                        if (runtime > 0) {
+                            pendingRuntime += runtime;
+                        } else {
+                            pendingWithoutRuntime++;
+                        }
+                    }
+                });
 
                 document.getElementById('statsExtracted').textContent = extracted;
                 document.getElementById('statsPending').textContent = pending;
                 document.getElementById('statsFailed').textContent = failed;
-                document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(totalBinaryBytes);
+                document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(usedBytes);
+
+                var estimateText;
+                if (pending === 0) {
+                    estimateText = 'nothing pending';
+                } else {
+                    estimateText = pendingWithEstimate > 0 ? formatDuration(pendingSeconds) : '?';
+                    if (pendingWithEstimate < pending) {
+                        estimateText += ' (' + pendingWithEstimate + ' of ' + pending + ' videos measured)';
+                    }
+                }
+                document.getElementById('statsEstimate').textContent = estimateText;
+
+                // Disk space: bytes per second of video observed on every extracted file (whatever the
+                // filters, for a steadier ratio), applied to the runtime of the pending videos shown.
+                var sampleBytes = 0, sampleRuntime = 0, sampleCount = 0;
+                allVideos.forEach(function (video) {
+                    var runtime = runtimeSeconds(video);
+                    var size = binarySize(video);
+                    if (ambilightState(video) === 'extracted' && runtime > 0 && size > 0) {
+                        sampleBytes += size;
+                        sampleRuntime += runtime;
+                        sampleCount++;
+                    }
+                });
+                var diskEl = document.getElementById('statsPendingDisk');
+                var diskWrapper = document.getElementById('statsPendingDiskWrapper');
+                if (pending === 0) {
+                    diskEl.textContent = '0 MB';
+                    diskWrapper.title = 'Nothing pending.';
+                } else if (sampleRuntime <= 0) {
+                    diskEl.textContent = '?';
+                    diskWrapper.title = 'No extracted video yet to base the estimate on.';
+                } else {
+                    var rate = sampleBytes / sampleRuntime;
+                    diskEl.textContent = '~' + formatDiskSize(rate * pendingRuntime) + (pendingWithoutRuntime > 0 ? ' (+' + pendingWithoutRuntime + ' of unknown length)' : '');
+                    diskWrapper.title = 'Runtime of the pending videos shown × ' + formatDiskSize(rate * 3600) + ' per hour of video, the average of the ' + sampleCount +
+                        ' extracted video' + (sampleCount > 1 ? 's' : '') + '. Files extracted with another LED count or extraction logic can make it less accurate.';
+                }
+
+                var note = document.getElementById('statsFilterNote');
+                if (shown.length !== allVideos.length) {
+                    note.textContent = 'Statistics for the ' + shown.length + ' of ' + allVideos.length + ' videos matching the type and search filters.';
+                    note.style.display = '';
+                } else {
+                    note.style.display = 'none';
+                }
             }
+
+            function formatDuration(seconds) {
+                if (seconds == null || !isFinite(seconds)) {
+                    return '-';
+                }
+                if (seconds < 60) {
+                    return '< 1 min';
+                }
+                var minutes = Math.round(seconds / 60);
+                if (minutes < 60) {
+                    return minutes + ' min';
+                }
+                var hours = Math.floor(minutes / 60);
+                var rest = minutes % 60;
+                if (hours < 48) {
+                    return hours + ' h ' + (rest < 10 ? '0' : '') + rest;
+                }
+                return (seconds / 86400).toFixed(1) + ' days';
+            }
+
+            function describeKind(entry) {
+                var codec = (entry.Codec || '?').toUpperCase();
+                var pix = entry.PixelFormat || '';
+                var depth = /12/.test(pix) ? '12-bit' : /10/.test(pix) ? '10-bit' : '8-bit';
+                var w = entry.Width || 0, h = entry.Height || 0;
+                var cls = w >= 3000 || (!w && h >= 1500) ? '4K' : w >= 1700 || (!w && h >= 900) ? '1080p' : w >= 1100 || (!w && h >= 650) ? '720p' : 'SD';
+                return codec + ' ' + depth + ' · ' + cls + (w && h ? ' (' + w + '×' + h + ')' : '') + ' · ' + (entry.Hdr ? 'HDR' : 'SDR');
+            }
+
+            function renderHardwareCheck(data) {
+                var status = data.Status || {};
+                var statusEl = document.getElementById('hardwareCheckStatus');
+                var button = document.getElementById('btnDetectHardware');
+                button.disabled = status.Running === true;
+                if (status.Running) {
+                    statusEl.textContent = 'Checking… ' + (status.KindsChecked || 0) + ' / ' + (status.KindsToCheck || 0) + ' kinds of video timed';
+                } else if (status.Error) {
+                    statusEl.textContent = 'Last check stopped: ' + status.Error;
+                } else if (status.FinishedAt) {
+                    statusEl.textContent = 'Last check: ' + new Date(status.FinishedAt).toLocaleString();
+                } else {
+                    statusEl.textContent = '';
+                }
+
+                var entries = data.Entries || [];
+                var container = document.getElementById('hardwareCheckResults');
+                var summary = document.getElementById('hardwareCheckSummary');
+                if (entries.length === 0) {
+                    summary.textContent = '(none yet)';
+                    container.innerHTML = '<div class="fieldDescription">No measurement yet for the saved extraction logic.</div>';
+                    return;
+                }
+                summary.textContent = '(' + entries.length + ' kind' + (entries.length > 1 ? 's' : '') + ')';
+
+                var html = '<div class="fieldDescription" style="margin-bottom:0.5em;">Every method available on this server is measured; the saved setting (' + escapeHtml(data.Setting || 'auto') + ') only chooses among them. ★ = fastest method with correct colors (what Auto uses), ▶ = method used with the saved setting.</div>' +
+                    '<div class="fieldDescription" style="margin-bottom:0.5em;"><strong>fps</strong>: video frames analysed per second during a short trial (about 4 s) on a sample of that kind; a 24 fps film is extracted ×(fps ÷ 24) faster than real time.<br>' +
+                    '<strong>Δ</strong> (color difference): how far the LED colors of a GPU method are from those of a CPU-only extraction of the same frames, as the average gap per color channel on a 0-255 scale. ' +
+                    'Δ0 = identical; below about 3 = invisible on the LEDs; above 8 = the method is rejected, because its colors are wrong or it did not return the same frames as the CPU. The CPU itself is the reference, so it has no Δ. Frames are aligned with the CPU ones before comparing.<br>' +
+                    '<strong>frames out of step</strong>: the method dropped (or added) frames compared with the CPU. Its colors are right, but the LEDs would be early or late by that many frames, so Auto only uses it when nothing else works.<br>' +
+                    '<strong>Expected extraction speed</strong>: the trial only times ffmpeg; a real extraction also reads the frames, computes the LED colors and writes the file. With a GPU method that work runs alongside ffmpeg, so the estimate is the trial speed minus 10 %; with the CPU it shares the processor with ffmpeg, so the estimate is lower. After a real extraction of at least 5000 frames, the speed actually observed replaces the estimate (“measured on the last extraction”).</div>' +
+                    '<table class="tblLibrary" style="width:100%;"><thead><tr>' +
+                    '<th>Kind of video</th><th>Method used</th><th>Measured speed of each method</th><th>Expected extraction speed</th><th>Checked</th>' +
+                    '</tr></thead><tbody>';
+                entries.forEach(function (e) {
+                    var used = e.UsedMethod || '-';
+                    var trials = (e.Trials || []).map(function (t) {
+                        var mark = (t.IsUsed ? '▶ ' : '') + (t.IsBest ? '★ ' : '');
+                        var line = mark + (t.IsUsed ? '<strong>' + escapeHtml(t.Method) + '</strong>' : escapeHtml(t.Method)) + ': ';
+                        if (!t.Ok) {
+                            line += '<span style="color:#ef4444;">failed</span>' +
+                                (t.Error ? ' <span style="font-size:0.85em;color:#9ca3af;">(' + escapeHtml(t.Error) + ')</span>' : '');
+                        } else {
+                            line += Math.round(t.FramesPerSecond) + ' fps';
+                            if (t.ColorDifference != null) {
+                                line += ' <span style="color:#9ca3af;" title="Average LED color gap with a CPU-only extraction (0-255 per channel; above 8 = rejected)">Δ' + t.ColorDifference.toFixed(2) + '</span>';
+                            }
+                            if (t.FrameShift) {
+                                line += ' <span style="color:#fbbf24;" title="Dropped or added frames compared with the CPU: the LEDs would be early or late">(' + (t.FrameShift > 0 ? '+' : '') + t.FrameShift + ' frame' + (Math.abs(t.FrameShift) > 1 ? 's' : '') + ' out of step)</span>';
+                            }
+                            if (!t.Usable) {
+                                line += ' <span style="color:#ef4444;">(too different from the CPU, rejected)</span>';
+                            }
+                        }
+                        return line;
+                    }).join('<br>');
+                    var expected = e.ExpectedFramesPerSecond || 0;
+                    var speed = expected > 0
+                        ? Math.round(expected) + ' fps (×' + (expected / 23.976).toFixed(1) + ' real time)' +
+                          '<br><span style="font-size:0.85em;color:#9ca3af;">' + (e.ExpectedIsMeasured ? 'measured on the last extraction' : 'estimated from the check (trial speed minus overhead)') + '</span>'
+                        : '-';
+                    var usedCell = '<strong>' + escapeHtml(used) + '</strong>';
+                    if (e.BestMethod && e.UsedMethod && e.BestMethod !== e.UsedMethod) {
+                        usedCell += '<br><span style="font-size:0.85em;color:#fbbf24;">Auto would use ' + escapeHtml(e.BestMethod) + '</span>';
+                    }
+                    html += '<tr>' +
+                        '<td title="' + escapeHtml(e.SampleName || '') + '">' + escapeHtml(describeKind(e)) + '</td>' +
+                        '<td>' + usedCell + '</td>' +
+                        '<td style="font-size:0.9em;">' + trials + '</td>' +
+                        '<td>' + speed + '</td>' +
+                        '<td style="font-size:0.85em;color:#9ca3af;">' + (e.CheckedAt ? new Date(e.CheckedAt).toLocaleDateString() : '-') + '</td>' +
+                        '</tr>';
+                });
+                html += '</tbody></table>';
+                container.innerHTML = html;
+            }
+
+            var hardwareCheckTimer = null;
+            function loadHardwareCheck() {
+                ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('Ambilight/HardwareCheck'), dataType: 'json' }).then(function (data) {
+                    renderHardwareCheck(data || {});
+                    clearTimeout(hardwareCheckTimer);
+                    if (data && data.Status && data.Status.Running) {
+                        hardwareCheckTimer = setTimeout(loadHardwareCheck, 2000);
+                    }
+                }).catch(function () {
+                    document.getElementById('hardwareCheckStatus').textContent = 'Could not read the hardware check results.';
+                });
+            }
+
+            document.getElementById('btnDetectHardware').addEventListener('click', function () {
+                ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('Ambilight/HardwareCheck') }).then(function () {
+                    setTimeout(loadHardwareCheck, 500);
+                }).catch(function () {
+                    Dashboard.alert('A hardware check is already running, or the plugin is not ready.');
+                });
+            });
 
             function escapeHtml(text) {
                 if (text == null) return '';
@@ -1050,36 +1320,8 @@ the Free Software Foundation, either version 3 of the License, or
                 const tbody = document.getElementById('videoTableBody');
                 tbody.innerHTML = '';
 
-                const filteredVideos = allVideos.filter(function(video) {
-                    // Filter by type
-                    var type = video.Type || '';
-                    if (currentTypeFilter === 'series' && type !== 'Episode') return false;
-                    if (currentTypeFilter === 'movies' && type === 'Episode') return false;
-
-                    // Filter by search text
-                    if (currentFilter) {
-                        var searchLower = currentFilter.toLowerCase();
-                        var matchesName = (video.Name || '').toLowerCase().indexOf(searchLower) !== -1;
-                        var matchesSeries = (video.SeriesName || '').toLowerCase().indexOf(searchLower) !== -1;
-                        if (!matchesName && !matchesSeries) {
-                            return false;
-                        }
-                    }
-
-                    // Filter by status
-                    if (currentStatusFilter !== 'all') {
-                        var status = video.ambilightStatus;
-                        var hasExtracted = !!(status && status.HasBinary);
-                        var hasFailed = !!(status && status.error);
-                        var isPending = !hasExtracted && !hasFailed;
-
-                        if (currentStatusFilter === 'extracted' && !hasExtracted) return false;
-                        if (currentStatusFilter === 'failed' && !hasFailed) return false;
-                        if (currentStatusFilter === 'pending' && !isPending) return false;
-                    }
-
-                    return true;
-                });
+                updateStatistics();
+                const filteredVideos = allVideos.filter(function(video) { return matchesFilters(video, false); });
 
                 // Group episodes by series and season (3-level hierarchy: Series → Season → Episodes)
                 var groupedData = {};
@@ -1159,7 +1401,7 @@ the Free Software Foundation, either version 3 of the License, or
                             allEpisodes = allEpisodes.concat(series.seasons[seasonNum]);
                         });
                         var seriesExtractedCount = allEpisodes.filter(function(e) { return e.ambilightStatus?.HasBinary; }).length;
-                        var seriesFailedCount = allEpisodes.filter(function(e) { return e.ambilightStatus?.error; }).length;
+                        var seriesFailedCount = allEpisodes.filter(function(e) { return ambilightState(e) === 'failed'; }).length;
                         var seriesPendingCount = allEpisodes.length - seriesExtractedCount - seriesFailedCount;
                         
                         // Determine series status
@@ -1203,7 +1445,7 @@ the Free Software Foundation, either version 3 of the License, or
                             extractPendingBtnHtml = '<button is="emby-button" class="emby-button raised btnExtractPending" data-scope="series" data-id="' + seriesId + '" style="margin-left: 10px; padding: 0.2em 0.5em; font-size: 0.8em; z-index: 10; float: right;">Extract all pending</button>';
                         }
                         
-                        seriesRow.innerHTML = '<td colspan="6"><span class="material-icons" style="vertical-align: middle; font-size: 1.2em;">' + seriesExpandIcon + '</span> ' +
+                        seriesRow.innerHTML = '<td colspan="8"><span class="material-icons" style="vertical-align: middle; font-size: 1.2em;">' + seriesExpandIcon + '</span> ' +
                             escapeHtml(series.name) + seriesStatusHtml + seriesStatsHtml + extractPendingBtnHtml + '</td>';
                         seriesRow.setAttribute('data-series-id', seriesCollapsedId);
                         seriesRow.setAttribute('data-collapsed', isSeriesCollapsed ? 'true' : 'false');
@@ -1217,7 +1459,7 @@ the Free Software Foundation, either version 3 of the License, or
 
                             // Calculate season stats
                             var extractedCount = episodes.filter(function(e) { return e.ambilightStatus?.HasBinary; }).length;
-                            var failedCount = episodes.filter(function(e) { return e.ambilightStatus?.error; }).length;
+                            var failedCount = episodes.filter(function(e) { return ambilightState(e) === 'failed'; }).length;
                             var pendingCount = episodes.length - extractedCount - failedCount;
                             
                             // Determine season status
@@ -1259,7 +1501,7 @@ the Free Software Foundation, either version 3 of the License, or
                                 seasonExtractPendingBtnHtml = '<button is="emby-button" class="emby-button raised btnExtractPending" data-scope="season" data-id="' + seasonId + '" style="margin-left: 10px; padding: 0.2em 0.5em; font-size: 0.8em; z-index: 10; float: right;">Extract Season ' + seasonNumber + ' pending</button>';
                             }
                             
-                            seasonRow.innerHTML = '<td colspan="6"><span style="padding-left: 1.5em;"><span class="material-icons" style="vertical-align: middle; font-size: 1.2em;">' + seasonExpandIcon + '</span> ' +
+                            seasonRow.innerHTML = '<td colspan="8"><span style="padding-left: 1.5em;"><span class="material-icons" style="vertical-align: middle; font-size: 1.2em;">' + seasonExpandIcon + '</span> ' +
                                 seasonName + seasonStatusHtml + seasonStatsHtml + '</span>' + seasonExtractPendingBtnHtml + '</td>';
                             seasonRow.setAttribute('data-season-id', seasonId);
                             seasonRow.setAttribute('data-collapsed', isSeasonCollapsed ? 'true' : 'false');
@@ -1424,6 +1666,15 @@ the Free Software Foundation, either version 3 of the License, or
                 if (status && status.HasBinary && status.BinarySize != null) {
                     sizeText = (status.BinarySize / 1024 / 1024).toFixed(2) + ' MB';
                 }
+                var estimateText = '-';
+                if (status && status.ExtractionStatus === 'extracting' && status.EstimatedExtractionSeconds != null && status.ExtractionFramesTotal > 0) {
+                    var remaining = status.EstimatedExtractionSeconds * Math.max(0, 1 - status.ExtractionFramesCurrent / status.ExtractionFramesTotal);
+                    estimateText = '<span title="' + escapeHtml('Remaining, with ' + (status.EstimatedExtractionMethod || '')) + '">~' + formatDuration(remaining) + ' left</span>';
+                } else if (status && !status.HasBinary && status.EstimatedExtractionSeconds != null) {
+                    estimateText = '<span title="' + escapeHtml('With ' + (status.EstimatedExtractionMethod || '')) + '">' + formatDuration(status.EstimatedExtractionSeconds) + '</span>';
+                } else if (status && !status.HasBinary) {
+                    estimateText = '<span style="color:#9ca3af;" title="This kind of video has not been measured yet: use \'Detect best extraction method\' in Settings">?</span>';
+                }
                 var videoName = video.Name || '';
                 var type = video.Type || '';
                 var videoIsEpisode = type === 'Episode';
@@ -1548,7 +1799,8 @@ the Free Software Foundation, either version 3 of the License, or
 
                 var logicText = '-';
                 if (status && status.HasBinary && status.ExtractionLogic) {
-                    logicText = '<span style="font-size:0.85em;color:#9ca3af;" title="Extraction logic used for this binary">' + escapeHtml(status.ExtractionLogic) + '</span>';
+                    var logicTitle = 'Extraction logic used for this binary' + (status.ExtractionBackend ? ' - decoded with ' + status.ExtractionBackend : '');
+                    logicText = '<span style="font-size:0.85em;color:#9ca3af;" title="' + escapeHtml(logicTitle) + '">' + escapeHtml(status.ExtractionLogic) + '</span>';
                 }
 
                 var trContent = '<td style="padding-top:1em;padding-bottom:1em;">' + titleCellHtml + '</td>' +
@@ -1557,6 +1809,7 @@ the Free Software Foundation, either version 3 of the License, or
                     '<td>' + formatText + '</td>' +
                     '<td>' + logicText + '</td>' +
                     '<td>' + sizeText + '</td>' +
+                    '<td>' + estimateText + '</td>' +
                     '<td>' + btnHtml + '</td>';
 
                 row.innerHTML = trContent;

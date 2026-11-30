@@ -12,9 +12,12 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Ambilight.Services.Extraction;
+using Jellyfin.Plugin.Ambilight.Services.Ffmpeg;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Ambilight.Services;
@@ -28,17 +31,148 @@ public sealed class AmbilightInProcessExtractor
     private readonly ILogger<AmbilightInProcessExtractor> _logger;
     private readonly PluginConfiguration _config;
     private readonly string _ffmpegPath;
+    private readonly Func<IReadOnlyList<string>>? _preferredRenderNodes;
 
     // Modest working resolution – we don't need full 4K to compute edge colors.
     private const int ExtractWidth = 320;
     private const int ExtractHeight = 180;
 
-    public AmbilightInProcessExtractor(ILogger<AmbilightInProcessExtractor> logger, PluginConfiguration config)
+    // Trial run used to validate and time each extraction chain before a full extraction.
+    // Frame-threaded software decoders need a few dozen frames to reach full speed, so throughput is
+    // measured after TrialWarmupFrames; otherwise a short trial makes a many-core CPU look slow.
+    private const int TrialFrames = 240;
+    private const int TrialWarmupFrames = 48;
+    private const int TrialMinTimedFrames = 48;
+    private static readonly TimeSpan TrialMaxTimedDuration = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan TrialTimeout = TimeSpan.FromSeconds(90);
+
+    // Chain order decided by a trial, per ffmpeg build, setting and kind of source, kept in the data
+    // folder; an entry is dropped when its chain fails during a real extraction.
+    private readonly HardwareCheckStore _checks;
+    private int _checkRunning;
+
+    /// <param name="logger">Logger.</param>
+    /// <param name="config">Plugin configuration (fallback when the plugin instance is not available).</param>
+    /// <param name="preferredRenderNodes">DRM render nodes configured in Jellyfin's own transcoding settings, tried first for VAAPI/QSV.</param>
+    public AmbilightInProcessExtractor(ILogger<AmbilightInProcessExtractor> logger, PluginConfiguration config, Func<IReadOnlyList<string>>? preferredRenderNodes = null)
     {
         _logger = logger;
         _config = config;
+        _preferredRenderNodes = preferredRenderNodes;
         _ffmpegPath = ResolveFfmpegPath();
+        _checks = new HardwareCheckStore(() =>
+        {
+            var folder = Config.AmbilightDataFolder?.Trim();
+            return string.IsNullOrEmpty(folder) ? "/data/ambilight" : folder;
+        });
     }
+
+    /// <summary>State of the last "detect best extraction method" run, for the configuration page.</summary>
+    public sealed class HardwareCheckStatus
+    {
+        public bool Running { get; set; }
+
+        public DateTimeOffset? StartedAt { get; set; }
+
+        public DateTimeOffset? FinishedAt { get; set; }
+
+        /// <summary>Kinds of video (codec, pixel format, resolution class) found in the libraries.</summary>
+        public int KindsToCheck { get; set; }
+
+        /// <summary>Kinds of video already timed.</summary>
+        public int KindsChecked { get; set; }
+
+        public string? Error { get; set; }
+    }
+
+    public HardwareCheckStatus CheckStatus { get; } = new();
+
+    /// <summary>Decisions currently known, most recent first.</summary>
+    public IReadOnlyList<HardwareCheckEntry> GetHardwareChecks() => _checks.All();
+
+    /// <summary>
+    /// Forgets every decision and times the extraction methods again on <paramref name="videoPaths"/>,
+    /// one video per kind (codec, pixel format, resolution class). Returns false if a check is already
+    /// running.
+    /// </summary>
+    public bool TryStartHardwareCheck(IReadOnlyList<string> videoPaths, CancellationToken cancellationToken)
+    {
+        if (Interlocked.CompareExchange(ref _checkRunning, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        CheckStatus.Running = true;
+        CheckStatus.StartedAt = DateTimeOffset.UtcNow;
+        CheckStatus.FinishedAt = null;
+        CheckStatus.KindsToCheck = videoPaths.Count;
+        CheckStatus.KindsChecked = 0;
+        CheckStatus.Error = null;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _checks.Clear();
+                var cfg = Config;
+                var zones = ComputeLedZones(
+                    ExtractWidth,
+                    ExtractHeight,
+                    (ushort)Math.Max(0, cfg.AmbilightTopLedCount),
+                    (ushort)Math.Max(0, cfg.AmbilightBottomLedCount),
+                    (ushort)Math.Max(0, cfg.AmbilightLeftLedCount),
+                    (ushort)Math.Max(0, cfg.AmbilightRightLedCount)).ToArray();
+                var logic = ExtractionLogicFactory.Create(cfg.AmbilightExtractionMethod);
+                var kinds = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var path in videoPaths)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if (!File.Exists(path))
+                        {
+                            continue;
+                        }
+
+                        var source = await ProbeSourceAsync(path, cancellationToken).ConfigureAwait(false);
+                        if (!kinds.Add(source.Kind))
+                        {
+                            continue;
+                        }
+
+                        var duration = await ProbeVideoDuration(path, cancellationToken).ConfigureAwait(false);
+                        await SelectChainsAsync(path, source, duration, GetCpuFilters(), logic, zones, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        CheckStatus.KindsChecked++;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                CheckStatus.Error = "cancelled";
+            }
+            catch (Exception ex)
+            {
+                CheckStatus.Error = ex.Message;
+                _logger.LogError(ex, "[Ambilight] Extractor: hardware check failed");
+            }
+            finally
+            {
+                CheckStatus.Running = false;
+                CheckStatus.FinishedAt = DateTimeOffset.UtcNow;
+                Interlocked.Exchange(ref _checkRunning, 0);
+            }
+        });
+
+        return true;
+    }
+
+    /// <summary>Result of an extraction.</summary>
+    /// <param name="Success">A complete AMb3 file was written.</param>
+    /// <param name="Backend">Human-readable label of the chain that produced it (e.g. "VAAPI (GPU decode + scale)").</param>
+    public sealed record ExtractionOutcome(bool Success, string? Backend);
 
     private PluginConfiguration Config => Plugin.Instance?.Configuration ?? _config;
 
@@ -179,31 +313,347 @@ public sealed class AmbilightInProcessExtractor
         return fallbackFps;
     }
 
-    private string BuildFfmpegArguments(string videoPath)
+    private static HostOs CurrentOs =>
+        OperatingSystem.IsWindows() ? HostOs.Windows : OperatingSystem.IsMacOS() ? HostOs.MacOs : HostOs.Linux;
+
+    /// <summary>
+    /// DRM render nodes for VAAPI/QSV: the device set in Jellyfin's transcoding settings first, then every
+    /// /dev/dri/renderD* node present (Linux only).
+    /// </summary>
+    private IReadOnlyList<string> GetRenderNodes()
     {
-        var hwaccel = Config.HardwareAcceleration ?? "auto";
-        var baseArgs = "-hide_banner -loglevel error";
-        
-        // Hardware acceleration options
-        // Note: For most modes we keep it simple - just enable hwaccel for decoding
-        // and let ffmpeg handle the format conversion automatically
-        string hwaccelArgs = hwaccel.ToLower() switch
+        var nodes = new List<string>();
+        if (CurrentOs != HostOs.Linux)
         {
-            "vaapi" => "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128",
-            "qsv" => "-hwaccel qsv",
-            "cuda" => "-hwaccel cuda",
-            "videotoolbox" => "-hwaccel videotoolbox",
-            "none" => "",
-            _ => "" // "auto" - let ffmpeg auto-detect, but don't force it
+            return nodes;
+        }
+
+        try
+        {
+            foreach (var preferred in _preferredRenderNodes?.Invoke() ?? Array.Empty<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(preferred) && File.Exists(preferred) && !nodes.Contains(preferred))
+                {
+                    nodes.Add(preferred);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Ambilight] Extractor: could not read Jellyfin's hardware device settings");
+        }
+
+        try
+        {
+            if (Directory.Exists("/dev/dri"))
+            {
+                foreach (var node in Directory.GetFiles("/dev/dri", "renderD*").OrderBy(n => n, StringComparer.Ordinal))
+                {
+                    if (!nodes.Contains(node))
+                    {
+                        nodes.Add(node);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Ambilight] Extractor: could not list /dev/dri");
+        }
+
+        return nodes;
+    }
+
+    /// <summary>Codec, pixel format and height of the first video stream (empty values if unknown).</summary>
+    private sealed record SourceInfo(string Codec, string PixelFormat, int Width, int Height, bool Hdr = false)
+    {
+        public bool HighBitDepth => PixelFormat.Contains("10", StringComparison.Ordinal) || PixelFormat.Contains("12", StringComparison.Ordinal);
+
+        /// <summary>Sources of the same kind get the same extraction chain.</summary>
+        public string Kind => ExtractionEstimator.Kind(Codec, PixelFormat, Width, Height, Hdr);
+    }
+
+    private async Task<SourceInfo> ProbeSourceAsync(string videoPath, CancellationToken cancellationToken)
+    {
+        var ffprobe = Path.IsPathRooted(_ffmpegPath)
+            ? Path.Combine(Path.GetDirectoryName(_ffmpegPath) ?? "/", OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe")
+            : "ffprobe";
+        var result = await FfmpegProcess.RunForOutputAsync(
+            ffprobe,
+            new[] { "-v", "error", "-select_streams", "V:0", "-show_entries", "stream=codec_name,pix_fmt,width,height,color_transfer", "-of", "json", videoPath },
+            TimeSpan.FromSeconds(30),
+            cancellationToken).ConfigureAwait(false);
+
+        if (result.ExitCode == 0)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(result.StdOut);
+                if (doc.RootElement.TryGetProperty("streams", out var streams) && streams.GetArrayLength() > 0)
+                {
+                    var st = streams[0];
+                    string Str(string name) => st.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? string.Empty : string.Empty;
+                    int Int(string name) => st.TryGetProperty(name, out var v) && v.TryGetInt32(out var i) ? i : 0;
+                    return new SourceInfo(Str("codec_name"), Str("pix_fmt"), Int("width"), Int("height"), ExtractionEstimator.IsHdrTransfer(Str("color_transfer")));
+                }
+            }
+            catch (JsonException)
+            {
+                // fall through
+            }
+        }
+
+        _logger.LogWarning("[Ambilight] Extractor: could not probe the video stream of {Path}; assuming 8-bit", videoPath);
+        return new SourceInfo(string.Empty, string.Empty, 0, 0);
+    }
+
+    /// <summary>
+    /// Filters applied on the CPU to the small (extraction-size) frame, before the RGB24 conversion.
+    /// Empty for now; this is the hook for per-source processing such as HDR tone mapping.
+    /// Must be empty or start with a comma.
+    /// </summary>
+    private static string GetCpuFilters() => string.Empty;
+
+    /// <summary>
+    /// Decides which chains to use, in order, for this source. The first time a kind of video is seen
+    /// (or after "Detect best extraction method"), every chain available on the machine is tried
+    /// briefly, whatever the setting: decode a few seconds, compare the LED colors with a CPU decode,
+    /// measure throughput. The measurements are kept per ffmpeg build, extraction logic and kind of
+    /// video; the setting then only chooses among them, so changing it needs no new check.
+    /// </summary>
+    private async Task<(List<ExtractionChain> Chains, string Key)> SelectChainsAsync(
+        string videoPath,
+        SourceInfo source,
+        float duration,
+        string cpuFilters,
+        IExtractionLogic logic,
+        (int x1, int y1, int x2, int y2)[] zones,
+        CancellationToken cancellationToken)
+    {
+        var cfg = Config;
+        var setting = (cfg.HardwareAcceleration ?? "auto").Trim().ToLowerInvariant();
+        var caps = await FfmpegCapabilities.DetectAsync(_ffmpegPath, cancellationToken).ConfigureAwait(false);
+        string key = string.Join('|', _ffmpegPath, caps.Version, cfg.AmbilightExtractionMethod, source.Kind, cpuFilters);
+
+        var entry = _checks.Get(key);
+        if (entry == null)
+        {
+            entry = await MeasureAllChainsAsync(key, videoPath, source, duration, cpuFilters, caps, logic, zones, cancellationToken).ConfigureAwait(false);
+        }
+
+        var ordered = entry.Decide(setting, cfg.AllowCpuFallback);
+        if (setting is not ("auto" or "none") && !entry.Trials.Any(t => t.Chain.Backend == setting))
+        {
+            _logger.LogWarning("[Ambilight] Extractor: hardware acceleration '{Setting}' is not available with this ffmpeg ({Version}) on this machine; using {Chain}", setting, caps.Version, ordered[0].Label);
+        }
+
+        return (ordered, key);
+    }
+
+    private async Task<HardwareCheckEntry> MeasureAllChainsAsync(
+        string key,
+        string videoPath,
+        SourceInfo source,
+        float duration,
+        string cpuFilters,
+        FfmpegCapabilities caps,
+        IExtractionLogic logic,
+        (int x1, int y1, int x2, int y2)[] zones,
+        CancellationToken cancellationToken)
+    {
+        var cfg = Config;
+        var candidates = FfmpegCommandBuilder.BuildAllCandidates(caps, CurrentOs, GetRenderNodes(), source.HighBitDepth, ExtractWidth, ExtractHeight);
+
+        double seek = duration > 120 ? Math.Round(duration * 0.3) : 0;
+        var reference = await RunTrialAsync(ExtractionChain.Cpu, videoPath, cpuFilters, seek, logic, zones, null, cancellationToken).ConfigureAwait(false);
+        var runs = new List<TrialRun> { reference };
+        foreach (var chain in candidates.Where(c => c.Tier != ChainTier.Cpu))
+        {
+            runs.Add(await RunTrialAsync(chain, videoPath, cpuFilters, seek, logic, zones, reference.Trial.Ok ? reference.Colors : null, cancellationToken).ConfigureAwait(false));
+        }
+
+        // The first trial also pays for JIT warm-up of the color computation: keep the fastest timing.
+        var computeTimes = runs.Where(r => r.Trial.Ok).Select(r => r.ComputeMsPerFrame).ToList();
+        double computeMsPerFrame = computeTimes.Count > 0 ? computeTimes.Min() : 0;
+
+        var trials = runs.Select(r => r.Trial).ToList();
+        var summary = string.Join("; ", trials.Select(t => t.Ok
+            ? $"{t.Chain.Label}: {t.FramesPerSecond:F0} fps" + (t.MeanAbsDiff is double d ? $", color diff {d:F2}" : string.Empty) + (t.FrameShift != 0 ? $", {t.FrameShift:+0;-0} frames out of step" : string.Empty) + (ChainSelection.IsUsable(t) ? string.Empty : " (rejected)")
+            : $"{t.Chain.Label}: failed ({t.Error})"));
+        _logger.LogInformation(
+            "[Ambilight] Extractor: hardware check for {Codec} {PixFmt} {Width}x{Height} {Range}: {Summary} -> best: {Chain}",
+            source.Codec, source.PixelFormat, source.Width, source.Height, source.Hdr ? "HDR" : "SDR", summary, ChainSelection.Decide("auto", true, trials)[0].Label);
+
+        var entry = new HardwareCheckEntry
+        {
+            Key = key,
+            Kind = source.Kind,
+            ExtractionMethod = cfg.AmbilightExtractionMethod ?? string.Empty,
+            Codec = source.Codec,
+            PixelFormat = source.PixelFormat,
+            Width = source.Width,
+            Height = source.Height,
+            Hdr = source.Hdr,
+            FfmpegVersion = caps.Version,
+            SampleName = Path.GetFileName(videoPath),
+            CheckedAt = DateTimeOffset.UtcNow,
+            Trials = trials.Select(t => new HardwareCheckTrial
+            {
+                Chain = t.Chain,
+                Ok = t.Ok,
+                FramesPerSecond = Math.Round(t.FramesPerSecond),
+                ColorDifference = t.MeanAbsDiff is double diff ? Math.Round(diff, 2) : null,
+                Error = t.Error,
+                FrameShift = t.FrameShift,
+            }).ToList(),
+            ComputeMsPerFrame = Math.Round(computeMsPerFrame, 3),
         };
-        
-        // Use simple software filter chain - hardware acceleration is only for decoding
-        // ffmpeg will automatically transfer frames to system memory for filtering
-        // Keep pixel format explicit in the filter graph to avoid driver-dependent
-        // color conversion quirks before writing rawvideo bytes.
-        string filterChain = $"scale={ExtractWidth}:{ExtractHeight},format=rgb24";
-        
-        return $"{baseArgs} {hwaccelArgs} -i \"{videoPath}\" -vf {filterChain} -pix_fmt rgb24 -f rawvideo pipe:1".Trim();
+        _checks.Set(entry);
+        return entry;
+    }
+
+    private sealed record TrialRun(ChainTrial Trial, byte[] Colors, double ComputeMsPerFrame = 0);
+
+    /// <summary>Extracts <see cref="TrialFrames"/> frames with one chain and computes their LED colors.</summary>
+    private async Task<TrialRun> RunTrialAsync(
+        ExtractionChain chain,
+        string videoPath,
+        string cpuFilters,
+        double seek,
+        IExtractionLogic logic,
+        (int x1, int y1, int x2, int y2)[] zones,
+        byte[]? referenceColors,
+        CancellationToken cancellationToken)
+    {
+        var args = FfmpegCommandBuilder.BuildArguments(chain, videoPath, ExtractWidth, ExtractHeight, cpuFilters, seek, TrialFrames);
+        int frameSize = ExtractWidth * ExtractHeight * 3;
+        var frame = new byte[frameSize];
+        var ledBytes = zones.Length * 3;
+        var colors = new byte[TrialFrames * ledBytes];
+        var zoneColors = new byte[ledBytes];
+        var buffered = new byte[TrialFrames * frameSize];
+        int frames = 0;
+
+        Process process;
+        try
+        {
+            process = FfmpegProcess.Start(_ffmpegPath, args);
+        }
+        catch (Exception ex)
+        {
+            return new TrialRun(new ChainTrial(chain, false, 0, null, ex.Message), Array.Empty<byte>());
+        }
+
+        using (process)
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            timeout.CancelAfter(TrialTimeout);
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            var stdout = process.StandardOutput.BaseStream;
+            // Frames are buffered and their LED colors computed afterwards, so that only ffmpeg's own
+            // throughput is timed: the color computation costs the same whatever the chain (and the
+            // first chain tried would otherwise also pay for JIT warm-up).
+            var sw = new Stopwatch();
+            bool stoppedEarly = false;
+            try
+            {
+                while (frames < TrialFrames && await ReadFrameAsync(stdout, frame, timeout.Token).ConfigureAwait(false))
+                {
+                    if (frames == TrialWarmupFrames)
+                    {
+                        sw.Start();
+                    }
+
+                    Buffer.BlockCopy(frame, 0, buffered, frames * frameSize, frameSize);
+                    frames++;
+
+                    // Slow chains (e.g. 4K decoded on the GPU but downscaled on the CPU) are timed for a
+                    // few seconds only, so that checking every chain stays short.
+                    if (sw.Elapsed > TrialMaxTimedDuration && frames >= TrialWarmupFrames + TrialMinTimedFrames)
+                    {
+                        stoppedEarly = true;
+                        break;
+                    }
+                }
+
+                sw.Stop();
+                if (stoppedEarly)
+                {
+                    FfmpegProcess.KillQuietly(process);
+                }
+
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                FfmpegProcess.KillQuietly(process);
+                cancellationToken.ThrowIfCancellationRequested();
+                return new TrialRun(new ChainTrial(chain, false, 0, null, "timed out"), Array.Empty<byte>());
+            }
+
+            var stderr = await stderrTask.ConfigureAwait(false);
+            if (!stoppedEarly && (process.ExitCode != 0 || frames < TrialFrames / 2))
+            {
+                var reason = ChainSelection.FailureReason(chain, stderr, process.ExitCode, frames);
+                if (Config.Debug)
+                {
+                    _logger.LogInformation("[Ambilight] Extractor: trial of {Chain} failed: {Stderr}", chain.Label, stderr);
+                }
+
+                return new TrialRun(new ChainTrial(chain, false, 0, null, reason), Array.Empty<byte>());
+            }
+
+            var computeWatch = Stopwatch.StartNew();
+            for (int i = 0; i < frames; i++)
+            {
+                Buffer.BlockCopy(buffered, i * frameSize, frame, 0, frameSize);
+                logic.ComputeFrameColors(frame, ExtractWidth, ExtractHeight, zones, zoneColors);
+                Buffer.BlockCopy(zoneColors, 0, colors, i * ledBytes, ledBytes);
+            }
+
+            computeWatch.Stop();
+            double computeMsPerFrame = frames > 0 ? computeWatch.Elapsed.TotalMilliseconds / frames : 0;
+
+            var used = colors.AsSpan(0, frames * ledBytes).ToArray();
+            int timedFrames = frames - TrialWarmupFrames - 1;
+            double fps = timedFrames > 0 && sw.Elapsed.TotalSeconds > 0 ? timedFrames / sw.Elapsed.TotalSeconds : 0;
+            double? diff = null;
+            int shift = 0;
+            if (referenceColors != null)
+            {
+                (diff, shift) = ChainSelection.AlignedMeanAbsDiff(referenceColors, used, ledBytes);
+            }
+
+            return new TrialRun(new ChainTrial(chain, true, fps, diff, null, shift), used, computeMsPerFrame);
+        }
+    }
+
+    private static async Task<bool> ReadFrameAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                return false;
+            }
+
+            total += n;
+        }
+
+        return true;
+    }
+
+    private static string? LastLine(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var line = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
+        return line is { Length: > 200 } ? line[..200] : line;
     }
 
     private async Task<float> ProbeVideoDuration(string videoPath, CancellationToken cancellationToken)
@@ -258,20 +708,94 @@ public sealed class AmbilightInProcessExtractor
         return fallbackDuration;
     }
 
-    public async Task<bool> ExtractAsync(string videoPath, string outputPath, CancellationToken cancellationToken, IProgress<(ulong current, ulong total)>? progress = null)
+    /// <summary>
+    /// Extracts the ambilight data of a video. Tries the chains decided by <see cref="SelectChainsAsync"/>
+    /// in order: when ffmpeg fails with one (driver issue, unsupported codec on the GPU...), the whole
+    /// file is extracted again with the next one instead of marking the item as failed.
+    /// </summary>
+    public async Task<ExtractionOutcome> ExtractAsync(string videoPath, string outputPath, CancellationToken cancellationToken, IProgress<(ulong current, ulong total)>? progress = null)
     {
         if (string.IsNullOrEmpty(videoPath) || !File.Exists(videoPath))
         {
             _logger.LogWarning("[Ambilight] Extractor: video file not found: {Path}", videoPath);
-            return false;
+            return new ExtractionOutcome(false, null);
         }
 
+        var cfg = Config;
+        float fps = await ProbeVideoFps(videoPath, cancellationToken).ConfigureAwait(false);
+        float duration = await ProbeVideoDuration(videoPath, cancellationToken).ConfigureAwait(false);
+        var source = await ProbeSourceAsync(videoPath, cancellationToken).ConfigureAwait(false);
+        string cpuFilters = GetCpuFilters();
+
+        var zones = ComputeLedZones(
+            ExtractWidth,
+            ExtractHeight,
+            (ushort)Math.Max(0, cfg.AmbilightTopLedCount),
+            (ushort)Math.Max(0, cfg.AmbilightBottomLedCount),
+            (ushort)Math.Max(0, cfg.AmbilightLeftLedCount),
+            (ushort)Math.Max(0, cfg.AmbilightRightLedCount)).ToArray();
+        if (zones.Length == 0)
+        {
+            _logger.LogWarning("[Ambilight] Extractor: no LED zones computed – check LED counts.");
+            return new ExtractionOutcome(false, null);
+        }
+
+        var logic = ExtractionLogicFactory.Create(cfg.AmbilightExtractionMethod);
+        var (chains, checkKey) = await SelectChainsAsync(videoPath, source, duration, cpuFilters, logic, zones, cancellationToken).ConfigureAwait(false);
+
+        for (int i = 0; i < chains.Count; i++)
+        {
+            var chain = chains[i];
+            var watch = Stopwatch.StartNew();
+            var (ok, error, frames) = await ExtractWithChainAsync(chain, cpuFilters, fps, duration, videoPath, outputPath, cancellationToken, progress).ConfigureAwait(false);
+            watch.Stop();
+            if (ok)
+            {
+                double speed = watch.Elapsed.TotalSeconds > 0 ? frames / watch.Elapsed.TotalSeconds : 0;
+                _logger.LogInformation("[Ambilight] Extractor: extracted {Path} with {Chain} ({Frames} frames, {Speed:F0} fps)", videoPath, chain.Label, frames, speed);
+
+                // Short files are dominated by process start-up and would skew the estimates.
+                if (frames >= 5000)
+                {
+                    _checks.RecordMeasuredSpeed(checkKey, chain, speed);
+                }
+
+                return new ExtractionOutcome(true, chain.Label);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // A chain that passed its trial can still fail on a later part of a file: mark it as failed
+            // for this kind of video so that the next decision skips it.
+            _checks.MarkFailed(checkKey, chain, error);
+
+            if (i + 1 < chains.Count)
+            {
+                _logger.LogWarning("[Ambilight] Extractor: {Chain} failed for {Path} ({Error}); retrying with {Next}", chain.Label, videoPath, error, chains[i + 1].Label);
+            }
+            else
+            {
+                _logger.LogWarning("[Ambilight] Extractor: {Chain} failed for {Path} ({Error}); no other extraction method left", chain.Label, videoPath, error);
+            }
+        }
+
+        return new ExtractionOutcome(false, null);
+    }
+
+    private async Task<(bool Ok, string? Error, ulong Frames)> ExtractWithChainAsync(
+        ExtractionChain chain,
+        string cpuFilters,
+        float fps,
+        float duration,
+        string videoPath,
+        string outputPath,
+        CancellationToken cancellationToken,
+        IProgress<(ulong current, ulong total)>? progress)
+    {
+        Process? ffmpegProcess = null;
         try
         {
             var cfg = Config;
-            // Probe video to get actual FPS and duration
-            float fps = await ProbeVideoFps(videoPath, cancellationToken).ConfigureAwait(false);
-            float duration = await ProbeVideoDuration(videoPath, cancellationToken).ConfigureAwait(false);
             ulong estimatedFrames = (ulong)(duration * fps);
             
             if (cfg.Debug)
@@ -290,7 +814,7 @@ public sealed class AmbilightInProcessExtractor
             if (ledsPerFrame == 0)
             {
                 _logger.LogWarning("[Ambilight] Extractor: no LED zones computed – check LED counts.");
-                return false;
+                return (false, "no LED zones", 0);
             }
 
             // Select the per-zone color algorithm chosen in the plugin configuration.
@@ -300,43 +824,33 @@ public sealed class AmbilightInProcessExtractor
                 _logger.LogInformation("[Ambilight] Extractor: using extraction logic {Logic}", extractionLogic.GetType().Name);
             }
 
-            // Build ffmpeg arguments with hardware acceleration
-            string ffmpegArgs = BuildFfmpegArguments(videoPath);
-            
-            // Start ffmpeg to produce a scaled RGB24 raw video stream.
-            var ffmpeg = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = _ffmpegPath,
-                    Arguments = ffmpegArgs,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
-                    WorkingDirectory = Path.GetDirectoryName(videoPath) ?? "/"
-                }
-            };
+            var ffmpegArgs = FfmpegCommandBuilder.BuildArguments(chain, videoPath, ExtractWidth, ExtractHeight, cpuFilters);
 
-            Task<string>? stderrTask = null;
-            
+            // Start ffmpeg to produce a scaled RGB24 raw video stream.
+            Process ffmpeg;
+            Task<string> stderrTask;
             try
             {
                 if (cfg.Debug)
                 {
-                    _logger.LogInformation("[Ambilight] Extractor: starting ffmpeg for {Path}", videoPath);
-                    _logger.LogInformation("[Ambilight] Extractor: ffmpeg args: {Args}", ffmpegArgs);
+                    _logger.LogInformation("[Ambilight] Extractor: starting ffmpeg ({Chain}) for {Path}", chain.Label, videoPath);
+                    _logger.LogInformation("[Ambilight] Extractor: ffmpeg args: {Args}", string.Join(' ', ffmpegArgs));
                 }
-                ffmpeg.Start();
-                
+
+                ffmpeg = FfmpegProcess.Start(_ffmpegPath, ffmpegArgs, Path.GetDirectoryName(videoPath));
+                ffmpegProcess = ffmpeg;
+
                 // Capture stderr asynchronously for error reporting
-                stderrTask = ffmpeg.StandardError.ReadToEndAsync(cancellationToken);
+                stderrTask = ffmpeg.StandardError.ReadToEndAsync();
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[Ambilight] Extractor: failed to start ffmpeg. Ensure ffmpeg is installed and in PATH.");
-                return false;
+                return (false, "ffmpeg could not be started", 0);
             }
+
+            // Never leave ffmpeg running behind a cancelled extraction (see also the finally block).
+            using var killOnCancel = cancellationToken.Register(() => FfmpegProcess.KillQuietly(ffmpeg));
 
             var stdout = ffmpeg.StandardOutput.BaseStream;
             int frameSize = ExtractWidth * ExtractHeight * 3; // rgb24
@@ -546,41 +1060,44 @@ public sealed class AmbilightInProcessExtractor
             }
 
             // Flush remaining frames in the last chapter
+            cancellationToken.ThrowIfCancellationRequested();
             FlushChapter();
 
+            await ffmpeg.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            string stderrOutput = string.Empty;
             try
             {
-                await ffmpeg.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                stderrOutput = await stderrTask.ConfigureAwait(false);
             }
             catch
             {
-                // ignore cancellation / wait errors
+                // Ignore errors reading stderr
             }
 
             if (frameIndex == 0)
             {
-                string stderrOutput = "";
-                if (stderrTask != null)
-                {
-                    try
-                    {
-                        stderrOutput = await stderrTask.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Ignore errors reading stderr
-                    }
-                }
-
                 if (!string.IsNullOrWhiteSpace(stderrOutput))
                 {
-                    _logger.LogWarning("[Ambilight] Extractor: no frames decoded for {Path}. ffmpeg stderr: {Error}", videoPath, stderrOutput);
+                    _logger.LogWarning("[Ambilight] Extractor: no frames decoded for {Path} with {Chain}. ffmpeg stderr: {Error}", videoPath, chain.Label, stderrOutput);
                 }
                 else
                 {
-                    _logger.LogWarning("[Ambilight] Extractor: no frames decoded for {Path}", videoPath);
+                    _logger.LogWarning("[Ambilight] Extractor: no frames decoded for {Path} with {Chain}", videoPath, chain.Label);
                 }
-                return false;
+
+                return (false, LastLine(stderrOutput) ?? "no frames decoded", 0);
+            }
+
+            if (ffmpeg.ExitCode != 0)
+            {
+                // ffmpeg stopped early: a truncated file would leave the LEDs frozen for the rest of the
+                // film. Only an error at the very end (e.g. a damaged last packet) is tolerated.
+                if (estimatedFrames == 0 || frameIndex < estimatedFrames * 0.98)
+                {
+                    return (false, $"ffmpeg exited with code {ffmpeg.ExitCode} after {frameIndex} of ~{estimatedFrames} frames: {LastLine(stderrOutput)}", 0);
+                }
+
+                _logger.LogWarning("[Ambilight] Extractor: ffmpeg exited with code {Code} at the end of {Path} ({Frames}/{Estimated} frames); keeping the result. {Error}", ffmpeg.ExitCode, videoPath, frameIndex, estimatedFrames, LastLine(stderrOutput));
             }
 
             // Write seeking index at end of file
@@ -634,12 +1151,20 @@ public sealed class AmbilightInProcessExtractor
                     fileSize,
                     fileSize / 1024.0 / 1024.0);
             }
-            return true;
+            return (true, null, frameIndex);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogError(ex, "[Ambilight] Extractor: exception extracting {Path}", videoPath);
-            return false;
+            _logger.LogError(ex, "[Ambilight] Extractor: exception extracting {Path} with {Chain}", videoPath, chain.Label);
+            return (false, ex.Message, 0);
+        }
+        finally
+        {
+            if (ffmpegProcess != null)
+            {
+                FfmpegProcess.KillQuietly(ffmpegProcess);
+                ffmpegProcess.Dispose();
+            }
         }
     }
 
