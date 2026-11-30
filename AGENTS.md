@@ -8,13 +8,14 @@ C# / .NET 8 plugin for Jellyfin that drives WLED LED strips with edge-detected v
 dotnet clean --configuration Release 2>&1 && dotnet restore && dotnet build --no-restore --configuration Release
 ```
 
-No test suite, no linter, no formatter, no typecheck beyond what the compiler provides. CI runs exactly the two commands above.
+Unit tests (xUnit, no GPU or ffmpeg needed) live in `tests/Jellyfin.Plugin.Ambilight.Tests` and run in CI with `dotnet test tests/Jellyfin.Plugin.Ambilight.Tests --configuration Release`. No linter, no formatter.
 
 ## Architecture (non-obvious facts)
 
 - **Entry point:** `Plugin.cs` — `BasePlugin<PluginConfiguration>` + `IHasWebPages`.
 - **DI wiring:** `Server/AmbilightServiceRegistrator.cs` registers `AmbilightEntryPoint` as a hosted service.
 - **Orchestrator:** `Server/AmbilightEntryPoint.cs` — `IHostedService` that subscribes to Jellyfin playback/library events and manages service lifecycles.
+- **Extraction chains:** `Services/Ffmpeg/` builds the ffmpeg command for each backend (`FfmpegCommandBuilder`, pure and unit-tested), detects ffmpeg capabilities and picks the chain order from short trial runs (`ChainSelection`). GPU chains decode *and* downscale on the GPU, then `hwdownload` the 320×180 frame.
 - **Extraction pipeline:** `AmbilightInProcessExtractor` spawns `ffmpeg` as a subprocess, reads raw RGB24 frames, computes per-LED-zone colors (Sobel + Gaussian), writes AMb3 binary files (Deflate-compressed chapters with delta encoding and RLE dedup). FPS/duration probed via `ffprobe`.
 - **Playback pipeline:** `AmbilightInProcessPlayer` auto-detects AMb2/AMb3 via magic bytes, decompresses/reconstructs frames, applies visual processing (gamma, saturation, smoothing, rotation), streams raw RGB over UDP to WLED.
 - **Storage:** File-based — `{itemId}.ambilight.json` (metadata) + `{itemId}.bin` (data). Default: `/data/ambilight`.
@@ -60,4 +61,4 @@ After any significant code change, always run these to verify nothing is broken:
 dotnet restore && dotnet build --no-restore --configuration Release
 ```
 
-There is no test suite, linter, or formatter. A clean build with 0 warnings and 0 errors is the verification gate. If the build fails, fix before committing.
+Then run `dotnet test tests/Jellyfin.Plugin.Ambilight.Tests --configuration Release`. A clean build with 0 warnings and 0 errors and passing tests are the verification gate. If either fails, fix before committing.

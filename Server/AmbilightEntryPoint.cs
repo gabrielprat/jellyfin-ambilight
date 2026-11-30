@@ -14,8 +14,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Ambilight.Services;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -35,6 +37,7 @@ public class AmbilightEntryPoint : IHostedService
     private readonly ILibraryManager _libraryManager;
     private readonly ISessionManager _sessionManager;
     private readonly IApplicationPaths _appPaths;
+    private readonly IServerConfigurationManager _serverConfig;
 
     private readonly PluginConfiguration _config;
 
@@ -48,22 +51,50 @@ public class AmbilightEntryPoint : IHostedService
     
     public AmbilightStorageService? Storage => _storage;
 
+    /// <summary>The extraction queue, for estimates of pending work.</summary>
+    public AmbilightExtractorService? Extractor => _extractor;
+
+    /// <summary>The extractor, for the hardware check endpoints.</summary>
+    public AmbilightInProcessExtractor? ExtractorCore { get; private set; }
+
+    /// <summary>Cancelled when the server stops.</summary>
+    public CancellationToken ShutdownToken => _cts?.Token ?? CancellationToken.None;
+
     public AmbilightEntryPoint(
         ILogger<AmbilightEntryPoint> logger,
         ILoggerFactory loggerFactory,
         ILibraryManager libraryManager,
         ISessionManager sessionManager,
-        IApplicationPaths appPaths)
+        IApplicationPaths appPaths,
+        IServerConfigurationManager serverConfig)
     {
         _logger = logger;
         _loggerFactory = loggerFactory;
         _libraryManager = libraryManager;
         _sessionManager = sessionManager;
         _appPaths = appPaths;
+        _serverConfig = serverConfig;
         _config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
     }
 
     private PluginConfiguration Config => Plugin.Instance?.Configuration ?? _config;
+
+    /// <summary>
+    /// Render nodes set in Jellyfin's own transcoding settings (VAAPI device, QSV device), so that the
+    /// extractor uses the same GPU as Jellyfin when a machine has several.
+    /// </summary>
+    private IReadOnlyList<string> GetJellyfinRenderNodes()
+    {
+        if (_serverConfig.GetConfiguration("encoding") is not EncodingOptions encoding)
+        {
+            return Array.Empty<string>();
+        }
+
+        return new[] { encoding.VaapiDevice, encoding.QsvDevice }
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(d => d!)
+            .ToArray();
+    }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -82,11 +113,16 @@ public class AmbilightEntryPoint : IHostedService
         _storage = new AmbilightStorageService(storageLogger, _config);
         _storage.CleanupStuckExtractions();
         
-        var extractorCore = new AmbilightInProcessExtractor(extractorCoreLogger, _config);
+        var extractorCore = new AmbilightInProcessExtractor(extractorCoreLogger, _config, GetJellyfinRenderNodes);
+        ExtractorCore = extractorCore;
         _extractor = new AmbilightExtractorService(extractorLogger, _libraryManager, _storage, _config, extractorCore);
         _playback = new AmbilightPlaybackService(playbackLogger, _sessionManager, _libraryManager, _storage, _config);
 
         _cts = new CancellationTokenSource();
+
+        // Extraction queue: reload what was waiting before the restart, then start the worker.
+        _extractor.RestoreQueue();
+        _ = Task.Run(() => _extractor.RunQueueAsync(_cts.Token), CancellationToken.None);
 
         // Subscribe to playback events
         _sessionManager.PlaybackStart += OnPlaybackStart;
@@ -170,8 +206,10 @@ public class AmbilightEntryPoint : IHostedService
 
             _storage.SaveOrUpdateItem(ambiItem);
 
-            // Run extraction
-            await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None);
+            // A single item started by the user goes to the front of the queue and ignores the
+            // extraction window: it starts as soon as an extraction slot is free.
+            _extractor.Enqueue(ambiItem, atFront: true, ignoreWindow: true);
+            await Task.CompletedTask.ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -185,7 +223,35 @@ public class AmbilightEntryPoint : IHostedService
     public bool CancelExtraction(string itemId)
     {
         if (_extractor == null) return false;
-        return _extractor.CancelExtraction(itemId);
+        return _extractor.Dequeue(itemId) || _extractor.CancelExtraction(itemId);
+    }
+
+    /// <summary>
+    /// Adds every video that has no ambilight data yet to the end of the extraction queue, in the
+    /// configured priority order. Videos already queued or being extracted keep their place.
+    /// </summary>
+    /// <param name="onlyIds">When given, only these videos (ids in "N" format), e.g. those shown with the
+    /// Extraction Manager's filters.</param>
+    /// <returns>The number of videos added.</returns>
+    public int EnqueueAllPending(ISet<string>? onlyIds = null)
+    {
+        if (_extractor == null) return 0;
+        int added = 0;
+        foreach (var item in _extractor.GetItemsNeedingExtraction())
+        {
+            if ((onlyIds != null && !onlyIds.Contains(item.Id)) || _extractor.Running.ContainsKey(item.Id) || _extractor.Queue.Contains(item.Id))
+            {
+                continue;
+            }
+
+            if (_extractor.Enqueue(item))
+            {
+                added++;
+            }
+        }
+
+        _logger.LogInformation("[Ambilight] Added {Count} videos to the extraction queue", added);
+        return added;
     }
 
     private void OnItemAdded(object? sender, ItemChangeEventArgs e)
@@ -259,9 +325,10 @@ public class AmbilightEntryPoint : IHostedService
                 {
                     if (Config.Debug)
                     {
-                        _logger.LogInformation("[Ambilight] Starting extraction for new item: {ItemName}", e.Item.Name);
+                        _logger.LogInformation("[Ambilight] Queueing extraction for new item: {ItemName}", e.Item.Name);
                     }
-                    await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None);
+                    _extractor.Enqueue(ambiItem);
+                    await Task.CompletedTask.ConfigureAwait(false);
                 }
                 else
                 {

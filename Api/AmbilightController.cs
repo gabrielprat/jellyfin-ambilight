@@ -17,6 +17,8 @@ using Jellyfin.Plugin.Ambilight.Server;
 using Jellyfin.Plugin.Ambilight.Services;
 using Jellyfin.Plugin.Ambilight.Services.Extraction;
 using Jellyfin.Plugin.Ambilight.Tasks;
+using Jellyfin.Plugin.Ambilight.Services.Ffmpeg;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -33,6 +35,53 @@ namespace Jellyfin.Plugin.Ambilight.Api;
 [Route("Ambilight")]
 public class AmbilightController : ControllerBase
 {
+    /// <summary>
+    /// Estimated extraction time of an item with the current settings, from the speed measured by the
+    /// hardware check for its kind of video (codec, pixel format, resolution). Null when that kind has
+    /// not been measured yet or Jellyfin has no stream information for the item.
+    /// </summary>
+    private static (double? Seconds, string? Method) EstimateExtraction(
+        BaseItem item,
+        IMediaSourceManager? mediaSources,
+        IReadOnlyList<HardwareCheckEntry> checks,
+        PluginConfiguration? config)
+    {
+        if (mediaSources == null || config == null || checks.Count == 0 || item.RunTimeTicks is not long ticks || ticks <= 0)
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            var video = MediaInfoReader.GetMainVideoStream(mediaSources, item.Id);
+            if (video == null)
+            {
+                return (null, null);
+            }
+
+            var entry = ExtractionEstimator.FindEntry(checks, config.AmbilightExtractionMethod, video.Kind);
+            var (speed, chain, _) = ExtractionEstimator.ExpectedSpeed(entry, config.HardwareAcceleration, config.AllowCpuFallback);
+            var seconds = ExtractionEstimator.EstimateSeconds(speed, TimeSpan.FromTicks(ticks).TotalSeconds, video.FramesPerSecond);
+            return (seconds, seconds == null ? null : chain?.Label);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    private IMediaSourceManager? GetMediaSourceManager()
+    {
+        try
+        {
+            return HttpContext.RequestServices.GetService<IMediaSourceManager>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private ILibraryManager? GetLibraryManager()
     {
         try
@@ -105,6 +154,8 @@ public class AmbilightController : ControllerBase
             var dataFolder = string.IsNullOrWhiteSpace(config?.AmbilightDataFolder) ? "/data/ambilight" : config!.AmbilightDataFolder.Trim();
             var entryPoint = AmbilightEntryPoint.Instance;
             var results = new Dictionary<string, AmbilightStatusResponse>();
+            var mediaSources = GetMediaSourceManager();
+            var checks = entryPoint?.ExtractorCore?.GetHardwareChecks() ?? Array.Empty<HardwareCheckEntry>();
 
             foreach (var itemId in itemIds)
             {
@@ -125,6 +176,7 @@ public class AmbilightController : ControllerBase
                 ulong extractionFramesCurrent = 0;
                 ulong extractionFramesTotal = 0;
                 string? binaryFormat = null;
+                string? extractionBackend = null;
 
                 if (entryPoint?.Storage != null)
                 {
@@ -136,6 +188,7 @@ public class AmbilightController : ControllerBase
                         extractionFramesCurrent = ambiItem.ExtractionFramesCurrent;
                         extractionFramesTotal = ambiItem.ExtractionFramesTotal;
                         binaryFormat = ambiItem.BinaryFormat;
+                        extractionBackend = ambiItem.ExtractionBackend;
                     }
                 }
 
@@ -160,8 +213,13 @@ public class AmbilightController : ControllerBase
                     ExtractionFramesCurrent = extractionFramesCurrent,
                     ExtractionFramesTotal = extractionFramesTotal,
                     BinaryFormat = binaryFormat,
-                    ExtractionLogic = extractionLogicName
+                    ExtractionLogic = extractionLogicName,
+                    ExtractionBackend = extractionBackend
                 };
+
+                var (estimateSeconds, estimateMethod) = EstimateExtraction(item, mediaSources, checks, config);
+                results[itemId].EstimatedExtractionSeconds = estimateSeconds;
+                results[itemId].EstimatedExtractionMethod = estimateMethod;
             }
 
             return Ok(results);
@@ -234,6 +292,7 @@ public class AmbilightController : ControllerBase
             ulong extractionFramesCurrent = 0;
             ulong extractionFramesTotal = 0;
             string? binaryFormat = null;
+            string? extractionBackend = null;
             
             if (entryPoint?.Storage != null)
             {
@@ -245,6 +304,7 @@ public class AmbilightController : ControllerBase
                     extractionFramesCurrent = ambiItem.ExtractionFramesCurrent;
                     extractionFramesTotal = ambiItem.ExtractionFramesTotal;
                     binaryFormat = ambiItem.BinaryFormat;
+                    extractionBackend = ambiItem.ExtractionBackend;
 
                     // Debug logging
                     if (extractionStatus == "extracting")
@@ -283,7 +343,8 @@ public class AmbilightController : ControllerBase
                 ExtractionFramesCurrent = extractionFramesCurrent,
                 ExtractionFramesTotal = extractionFramesTotal,
                 BinaryFormat = binaryFormat,
-                ExtractionLogic = extractionLogicName
+                ExtractionLogic = extractionLogicName,
+                ExtractionBackend = extractionBackend
             };
 
             return Ok(status);
@@ -307,50 +368,151 @@ public class AmbilightController : ControllerBase
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     public ActionResult<AmbilightExtractAllResponse> ExtractAllPending()
     {
-        try
+        var entryPoint = AmbilightEntryPoint.Instance;
+        if (entryPoint?.Extractor == null)
         {
-            var taskManager = HttpContext.RequestServices.GetService<ITaskManager>();
-            if (taskManager == null)
-            {
-                return StatusCode(500, new { error = "Task manager not available" });
-            }
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
 
-            // Find the extraction task
-            var extractionTask = taskManager.ScheduledTasks
-                .FirstOrDefault(t => t.ScheduledTask is ExtractPendingAmbilightTask);
-            
-            if (extractionTask == null)
-            {
-                return StatusCode(500, new { error = "Extraction task not found. Restart Jellyfin to register the task." });
-            }
-            
-            // Check if task is already running
-            if (extractionTask.State == TaskState.Running)
-            {
-                return Ok(new AmbilightExtractAllResponse
-                {
-                    QueuedCount = 0,
-                    Message = "Extraction task is already running. Check Jellyfin Dashboard > Scheduled Tasks for progress."
-                });
-            }
+        int added = entryPoint.EnqueueAllPending();
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var message = added == 0
+            ? "Every pending video is already in the extraction queue."
+            : $"{added} videos added to the extraction queue.";
+        if (added > 0 && !ExtractionWindow.IsOpen(config, DateTime.Now))
+        {
+            message += $" They will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
+        }
 
-            // Trigger the task using the task manager
-            taskManager.Execute(extractionTask, new MediaBrowser.Model.Tasks.TaskOptions());
+        return Accepted(new AmbilightExtractAllResponse { QueuedCount = added, Message = message });
+    }
 
-            return Accepted(new AmbilightExtractAllResponse
+    /// <summary>
+    /// Extraction queue: videos being extracted, then waiting videos in order, with what the page needs
+    /// to estimate when each one will be extracted (server time, extraction window, slots).
+    /// </summary>
+    [HttpGet("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<AmbilightQueueResponse> GetQueue()
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        var extractor = entryPoint?.Extractor;
+        if (extractor == null || entryPoint?.Storage == null)
+        {
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
+
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var response = new AmbilightQueueResponse
+        {
+            ServerTime = DateTimeOffset.Now,
+            WindowEnabled = config.ExtractionWindowEnabled,
+            WindowStart = config.ExtractionWindowStart,
+            WindowEnd = config.ExtractionWindowEnd,
+            WindowOpen = ExtractionWindow.IsOpen(config, DateTime.Now),
+            MaxConcurrent = config.MaxConcurrentExtractions > 0 ? config.MaxConcurrentExtractions : 1,
+        };
+
+        foreach (var (id, startedAt) in extractor.Running)
+        {
+            var item = entryPoint.Storage.GetItem(id);
+            response.Running.Add(new AmbilightQueueItem
             {
-                QueuedCount = -1, // Unknown at this point, task will count during execution
-                Message = "Extraction task started. Check Jellyfin Dashboard > Scheduled Tasks for progress."
+                ItemId = id,
+                Name = item?.Name ?? id,
+                StartedAt = startedAt,
+                FramesCurrent = item?.ExtractionFramesCurrent ?? 0,
+                FramesTotal = item?.ExtractionFramesTotal ?? 0,
             });
         }
-        catch (Exception ex)
+
+        foreach (var entry in extractor.Queue.Snapshot())
         {
-            return StatusCode(500, new { 
-                error = ex.Message,
-                type = ex.GetType().Name,
-                stackTrace = ex.StackTrace 
-            });
+            response.Queued.Add(new AmbilightQueueItem { ItemId = entry.ItemId, Name = entry.Name, IgnoreWindow = entry.IgnoreWindow, AddedAt = entry.AddedAt });
         }
+
+        return Ok(response);
+    }
+
+    /// <summary>
+    /// Adds the given videos that have no ambilight data yet to the end of the queue, in the configured
+    /// priority order (the Extraction Manager sends the videos matching its filters).
+    /// </summary>
+    [HttpPost("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    public ActionResult<AmbilightExtractAllResponse> AddToQueue([FromBody] List<string>? itemIds)
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        if (entryPoint?.Extractor == null)
+        {
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
+
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in itemIds ?? new List<string>())
+        {
+            if (Guid.TryParse(id, out var guid))
+            {
+                ids.Add(guid.ToString("N"));
+            }
+        }
+
+        int added = ids.Count == 0 ? 0 : entryPoint.EnqueueAllPending(ids);
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var message = added == 0
+            ? "These videos are already extracted or in the extraction queue."
+            : $"{added} videos added to the extraction queue.";
+        if (added > 0 && !ExtractionWindow.IsOpen(config, DateTime.Now))
+        {
+            message += $" They will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
+        }
+
+        return Accepted(new AmbilightExtractAllResponse { QueuedCount = added, Message = message });
+    }
+
+    /// <summary>Moves a queued video to a position (0 = next).</summary>
+    [HttpPost("Queue/{itemId}/Move")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult MoveInQueue([FromRoute, Required] string itemId, [FromQuery, Required] int position)
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        if (extractor == null || !Guid.TryParse(itemId, out var guid))
+        {
+            return NotFound();
+        }
+
+        return extractor.MoveInQueue(guid.ToString("N"), position) ? NoContent() : NotFound();
+    }
+
+    /// <summary>Removes a video from the queue (it goes back to pending).</summary>
+    [HttpDelete("Queue/{itemId}")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult RemoveFromQueue([FromRoute, Required] string itemId)
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        if (extractor == null || !Guid.TryParse(itemId, out var guid))
+        {
+            return NotFound();
+        }
+
+        return extractor.Dequeue(guid.ToString("N")) ? NoContent() : NotFound();
+    }
+
+    /// <summary>Empties the queue. Running extractions continue.</summary>
+    [HttpDelete("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<AmbilightExtractAllResponse> ClearQueue()
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        int removed = extractor?.ClearQueue() ?? 0;
+        return Ok(new AmbilightExtractAllResponse { QueuedCount = removed, Message = $"{removed} videos removed from the extraction queue." });
     }
 
     /// <summary>
@@ -401,7 +563,7 @@ public class AmbilightController : ControllerBase
             {
                 ItemId = guid,
                 ItemName = item.Name,
-                Message = "Extraction started in background"
+                Message = "Added at the top of the extraction queue"
             });
         }
         catch (Exception ex)
@@ -471,6 +633,152 @@ public class AmbilightController : ControllerBase
     /// Deletes the ambilight binary for a specific item so it can be re-extracted.
     /// </summary>
     /// <param name="itemId">The item ID.</param>
+    /// <summary>
+    /// Gets the extraction method chosen for each kind of video, the measurements behind it and the
+    /// state of the last detection run.
+    /// </summary>
+    [HttpGet("HardwareCheck")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public ActionResult<AmbilightHardwareCheckResponse> GetHardwareCheck()
+    {
+        var core = AmbilightEntryPoint.Instance?.ExtractorCore;
+        if (core == null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var method = config.AmbilightExtractionMethod ?? string.Empty;
+        var views = core.GetHardwareChecks()
+            .Where(e => e.ExtractionMethod == method)
+            .Select(e =>
+            {
+                var (speed, used, measured) = ExtractionEstimator.ExpectedSpeed(e, config.HardwareAcceleration, config.AllowCpuFallback);
+                var best = e.Decide("auto", true).FirstOrDefault();
+                return new AmbilightHardwareCheckView
+                {
+                    Codec = e.Codec,
+                    PixelFormat = e.PixelFormat,
+                    Width = e.Width,
+                    Height = e.Height,
+                    Hdr = e.Hdr,
+                    SampleName = e.SampleName,
+                    CheckedAt = e.CheckedAt,
+                    UsedMethod = used?.Label,
+                    BestMethod = best?.Label,
+                    ExpectedFramesPerSecond = Math.Round(speed),
+                    ExpectedIsMeasured = measured,
+                    Trials = e.Trials.Select(t => new AmbilightHardwareCheckTrialView
+                    {
+                        Method = t.Method,
+                        Ok = t.Ok,
+                        Usable = t.Usable,
+                        FramesPerSecond = t.FramesPerSecond,
+                        ColorDifference = t.ColorDifference,
+                        FrameShift = t.FrameShift,
+                        Error = t.Error,
+                        IsUsed = used != null && t.Chain.Equals(used),
+                        IsBest = best != null && t.Chain.Equals(best),
+                    }).ToList(),
+                };
+            })
+            .ToList();
+
+        return Ok(new AmbilightHardwareCheckResponse
+        {
+            Setting = config.HardwareAcceleration ?? "auto",
+            Status = core.CheckStatus,
+            Entries = views,
+        });
+    }
+
+    /// <summary>
+    /// Forgets the chosen extraction methods and times them again on one video of each kind (codec,
+    /// pixel format, resolution) present in the libraries, the most recently added one. Kinds come from
+    /// Jellyfin's media info, so the whole library is covered without probing files. Runs in the background.
+    /// </summary>
+    [HttpPost("HardwareCheck")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public ActionResult StartHardwareCheck()
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        var core = entryPoint?.ExtractorCore;
+        if (entryPoint?.Storage == null || core == null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var mediaSources = GetMediaSourceManager();
+        if (mediaSources == null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var samplePerKind = new Dictionary<string, string>(StringComparer.Ordinal);
+        var items = entryPoint.Storage.EnumerateItems()
+            .Where(i => !string.IsNullOrEmpty(i.FilePath))
+            .OrderByDescending(i => DateTime.TryParse(i.JellyfinDateCreated, out var d) ? d : DateTime.MinValue);
+        foreach (var item in items)
+        {
+            if (!Guid.TryParse(item.Id, out var id))
+            {
+                continue;
+            }
+
+            var video = MediaInfoReader.GetMainVideoStream(mediaSources, id);
+            if (video != null)
+            {
+                samplePerKind.TryAdd(video.Kind, item.FilePath);
+            }
+        }
+
+        var paths = samplePerKind.Values.ToList();
+
+        return core.TryStartHardwareCheck(paths, entryPoint.ShutdownToken)
+            ? Accepted()
+            : Conflict("A hardware check is already running.");
+    }
+
+    /// <summary>
+    /// Estimated time to extract every pending item with the current settings, one item at a time.
+    /// </summary>
+    [HttpGet("ExtractionEstimate")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public ActionResult<AmbilightExtractionEstimateResponse> GetExtractionEstimate()
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        var libraryManager = GetLibraryManager();
+        if (entryPoint?.Extractor == null || entryPoint.ExtractorCore == null || libraryManager == null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var config = Plugin.Instance?.Configuration;
+        var mediaSources = GetMediaSourceManager();
+        var checks = entryPoint.ExtractorCore.GetHardwareChecks();
+        var response = new AmbilightExtractionEstimateResponse();
+        foreach (var pending in entryPoint.Extractor.GetItemsNeedingExtraction())
+        {
+            response.PendingItems++;
+            var item = Guid.TryParse(pending.Id, out var guid) ? libraryManager.GetItemById(guid) : null;
+            var (seconds, _) = item == null ? (null, null) : EstimateExtraction(item, mediaSources, checks, config);
+            if (seconds is double s)
+            {
+                response.EstimatedItems++;
+                response.TotalSeconds += s;
+            }
+        }
+
+        return Ok(response);
+    }
+
     [HttpDelete("Binary/{itemId}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -526,6 +834,90 @@ public class AmbilightStatusResponse
     /// "Sobel edge-weighted" or "Linear-light averaging". Null for non-AMb3 or missing files.
     /// </summary>
     public string? ExtractionLogic { get; set; }
+
+    /// <summary>How the video was decoded/downscaled for the last extraction (null if unknown).</summary>
+    public string? ExtractionBackend { get; set; }
+
+    /// <summary>Estimated extraction time with the current settings, in seconds (null if not measured yet).</summary>
+    public double? EstimatedExtractionSeconds { get; set; }
+
+    /// <summary>Extraction method the estimate is based on.</summary>
+    public string? EstimatedExtractionMethod { get; set; }
+}
+
+public class AmbilightExtractionEstimateResponse
+{
+    /// <summary>Items waiting for extraction.</summary>
+    public int PendingItems { get; set; }
+
+    /// <summary>Pending items whose kind of video has been measured.</summary>
+    public int EstimatedItems { get; set; }
+
+    /// <summary>Sum of the estimates of <see cref="EstimatedItems"/>, in seconds.</summary>
+    public double TotalSeconds { get; set; }
+}
+
+public class AmbilightHardwareCheckResponse
+{
+    /// <summary>Current hardware acceleration setting.</summary>
+    public string Setting { get; set; } = "auto";
+
+    public AmbilightInProcessExtractor.HardwareCheckStatus Status { get; set; } = new();
+
+    /// <summary>Measurements for the current extraction logic, one per kind of video, most recent first.</summary>
+    public IReadOnlyList<AmbilightHardwareCheckView> Entries { get; set; } = Array.Empty<AmbilightHardwareCheckView>();
+}
+
+public class AmbilightHardwareCheckView
+{
+    public string Codec { get; set; } = string.Empty;
+
+    public string PixelFormat { get; set; } = string.Empty;
+
+    public int Width { get; set; }
+
+    public int Height { get; set; }
+
+    public bool Hdr { get; set; }
+
+    public string? SampleName { get; set; }
+
+    public DateTimeOffset CheckedAt { get; set; }
+
+    /// <summary>Method used with the current setting.</summary>
+    public string? UsedMethod { get; set; }
+
+    /// <summary>Method "Auto" would use.</summary>
+    public string? BestMethod { get; set; }
+
+    /// <summary>Expected whole-extraction speed with the current setting (0 if unknown).</summary>
+    public double ExpectedFramesPerSecond { get; set; }
+
+    /// <summary>True when <see cref="ExpectedFramesPerSecond"/> comes from a real extraction.</summary>
+    public bool ExpectedIsMeasured { get; set; }
+
+    public List<AmbilightHardwareCheckTrialView> Trials { get; set; } = new();
+}
+
+public class AmbilightHardwareCheckTrialView
+{
+    public string Method { get; set; } = string.Empty;
+
+    public bool Ok { get; set; }
+
+    public bool Usable { get; set; }
+
+    public double FramesPerSecond { get; set; }
+
+    public double? ColorDifference { get; set; }
+
+    public int FrameShift { get; set; }
+
+    public string? Error { get; set; }
+
+    public bool IsUsed { get; set; }
+
+    public bool IsBest { get; set; }
 }
 
 public class AmbilightExtractResponse
@@ -533,6 +925,45 @@ public class AmbilightExtractResponse
     public Guid ItemId { get; set; }
     public string? ItemName { get; set; }
     public string? Message { get; set; }
+}
+
+public class AmbilightQueueResponse
+{
+    public DateTimeOffset ServerTime { get; set; }
+
+    public bool WindowEnabled { get; set; }
+
+    public string? WindowStart { get; set; }
+
+    public string? WindowEnd { get; set; }
+
+    public bool WindowOpen { get; set; }
+
+    public int MaxConcurrent { get; set; }
+
+    /// <summary>Videos being extracted.</summary>
+    public List<AmbilightQueueItem> Running { get; set; } = new();
+
+    /// <summary>Videos waiting, in the order they will start.</summary>
+    public List<AmbilightQueueItem> Queued { get; set; } = new();
+}
+
+public class AmbilightQueueItem
+{
+    public string ItemId { get; set; } = string.Empty;
+
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>Started by the user for this video: may start outside the extraction window.</summary>
+    public bool IgnoreWindow { get; set; }
+
+    public DateTimeOffset? AddedAt { get; set; }
+
+    public DateTimeOffset? StartedAt { get; set; }
+
+    public ulong FramesCurrent { get; set; }
+
+    public ulong FramesTotal { get; set; }
 }
 
 public class AmbilightExtractAllResponse

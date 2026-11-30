@@ -25,6 +25,9 @@ jobs:
     
     - name: Build
       run: dotnet build --no-restore --configuration Release
+
+    - name: Test
+      run: dotnet test tests/Jellyfin.Plugin.Ambilight.Tests --configuration Release
     
     - name: Create release package
       if: github.event_name == 'release'
