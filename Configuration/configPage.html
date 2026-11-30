@@ -267,11 +267,18 @@ the Free Software Foundation, either version 3 of the License, or
                             <span class="material-icons" style="color: #ef4444; vertical-align: middle;">error</span>
                             <span id="statsFailed">0</span> Failed
                         </div>
-                        <div style="padding: 0.5em; margin-left: auto; white-space: nowrap;">
-                            Total disk space used by binaries:
-                            <strong id="statsBinaryDiskUsage">0 MB</strong>
+                        <div style="padding: 0.5em; margin-left: auto; white-space: nowrap; text-align: right;">
+                            <div title="Size of the ambilight files of the extracted videos shown (type and search filters applied).">
+                                Disk space used by binaries:
+                                <strong id="statsBinaryDiskUsage">0 MB</strong>
+                            </div>
+                            <div id="statsPendingDiskWrapper" title="">
+                                Estimated disk space for pending:
+                                <strong id="statsPendingDisk">-</strong>
+                            </div>
                         </div>
                     </div>
+                    <div id="statsFilterNote" class="fieldDescription" style="display: none; margin-top: -0.75em; margin-bottom: 1em;"></div>
 
                     <div id="loadingMessage" style="text-align: center; padding: 2em;">
                         <p>Loading library...</p>
@@ -978,7 +985,7 @@ the Free Software Foundation, either version 3 of the License, or
                     // Clear extracting flags for items that have finished (either extracted or failed)
                     allVideos.forEach(function (video) {
                         var status = video.ambilightStatus;
-                        if (status && (status.HasBinary || status.error)) {
+                        if (status && (status.HasBinary || status.ExtractionStatus === 'failed')) {
                             if (extractingIds[video.Id]) {
                                 delete extractingIds[video.Id];
                             }
@@ -1019,24 +1026,109 @@ the Free Software Foundation, either version 3 of the License, or
                 return (bytes / oneMb).toFixed(2) + ' MB';
             }
 
-            function updateStatistics() {
-                const extracted = allVideos.filter(v => v.ambilightStatus?.HasBinary).length;
-                const failed = allVideos.filter(v => v.ambilightStatus?.ExtractionStatus === 'failed').length;
-                const pending = allVideos.length - extracted - failed;
-                const totalBinaryBytes = allVideos.reduce(function(sum, video) {
-                    const status = video.ambilightStatus;
-                    if (!status || !status.HasBinary) {
-                        return sum;
-                    }
+            // 'extracted' (a file exists), 'failed' (last extraction failed, no file) or 'pending'
+            // (not extracted yet, including queued and extracting).
+            function ambilightState(video) {
+                var status = video.ambilightStatus;
+                if (status && status.HasBinary) return 'extracted';
+                if (status && status.ExtractionStatus === 'failed') return 'failed';
+                return 'pending';
+            }
 
-                    const size = Number(status.BinarySize);
-                    return sum + (Number.isFinite(size) && size > 0 ? size : 0);
-                }, 0);
+            function runtimeSeconds(video) {
+                var ticks = Number(video.RunTimeTicks);
+                return Number.isFinite(ticks) && ticks > 0 ? ticks / 1e7 : 0;
+            }
+
+            function matchesFilters(video, ignoreStatus) {
+                var type = video.Type || '';
+                if (currentTypeFilter === 'series' && type !== 'Episode') return false;
+                if (currentTypeFilter === 'movies' && type === 'Episode') return false;
+
+                if (currentFilter) {
+                    var searchLower = currentFilter.toLowerCase();
+                    var matchesName = (video.Name || '').toLowerCase().indexOf(searchLower) !== -1;
+                    var matchesSeries = (video.SeriesName || '').toLowerCase().indexOf(searchLower) !== -1;
+                    if (!matchesName && !matchesSeries) {
+                        return false;
+                    }
+                }
+
+                if (!ignoreStatus && currentStatusFilter !== 'all' && ambilightState(video) !== currentStatusFilter) {
+                    return false;
+                }
+
+                return true;
+            }
+
+            function binarySize(video) {
+                var size = Number(video.ambilightStatus && video.ambilightStatus.BinarySize);
+                return Number.isFinite(size) && size > 0 ? size : 0;
+            }
+
+            // Statistics follow the type and search filters (not the status filter, which would leave only
+            // one non-zero counter).
+            function updateStatistics() {
+                var shown = allVideos.filter(function (v) { return matchesFilters(v, true); });
+                var extracted = 0, failed = 0, pending = 0, usedBytes = 0;
+                var pendingRuntime = 0, pendingWithoutRuntime = 0;
+                shown.forEach(function (video) {
+                    var state = ambilightState(video);
+                    if (state === 'extracted') {
+                        extracted++;
+                        usedBytes += binarySize(video);
+                    } else if (state === 'failed') {
+                        failed++;
+                    } else {
+                        pending++;
+                        var runtime = runtimeSeconds(video);
+                        if (runtime > 0) {
+                            pendingRuntime += runtime;
+                        } else {
+                            pendingWithoutRuntime++;
+                        }
+                    }
+                });
 
                 document.getElementById('statsExtracted').textContent = extracted;
                 document.getElementById('statsPending').textContent = pending;
                 document.getElementById('statsFailed').textContent = failed;
-                document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(totalBinaryBytes);
+                document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(usedBytes);
+
+                // Disk space: bytes per second of video observed on every extracted file (whatever the
+                // filters, for a steadier ratio), applied to the runtime of the pending videos shown.
+                var sampleBytes = 0, sampleRuntime = 0, sampleCount = 0;
+                allVideos.forEach(function (video) {
+                    var runtime = runtimeSeconds(video);
+                    var size = binarySize(video);
+                    if (ambilightState(video) === 'extracted' && runtime > 0 && size > 0) {
+                        sampleBytes += size;
+                        sampleRuntime += runtime;
+                        sampleCount++;
+                    }
+                });
+                var diskEl = document.getElementById('statsPendingDisk');
+                var diskWrapper = document.getElementById('statsPendingDiskWrapper');
+                if (pending === 0) {
+                    diskEl.textContent = '0 MB';
+                    diskWrapper.title = 'Nothing pending.';
+                } else if (sampleRuntime <= 0) {
+                    diskEl.textContent = '?';
+                    diskWrapper.title = 'No extracted video yet to base the estimate on.';
+                } else {
+                    var rate = sampleBytes / sampleRuntime;
+                    diskEl.textContent = '~' + formatDiskSize(rate * pendingRuntime) + (pendingWithoutRuntime > 0 ? ' (+' + pendingWithoutRuntime + ' of unknown length)' : '');
+                    diskWrapper.title = 'Runtime of the pending videos shown × ' + formatDiskSize(rate * 3600) + ' per hour of video, the average of the ' + sampleCount +
+                        ' extracted video' + (sampleCount > 1 ? 's' : '') + '. Files extracted with another LED count or extraction logic can make it less accurate.';
+                }
+
+                var note = document.getElementById('statsFilterNote');
+                if (shown.length !== allVideos.length) {
+                    note.textContent = 'Statistics for the ' + shown.length + ' of ' + allVideos.length + ' videos matching the type and search filters.';
+                    note.style.display = '';
+                } else {
+                    note.style.display = 'none';
+                }
             }
 
             function escapeHtml(text) {
@@ -1050,36 +1142,8 @@ the Free Software Foundation, either version 3 of the License, or
                 const tbody = document.getElementById('videoTableBody');
                 tbody.innerHTML = '';
 
-                const filteredVideos = allVideos.filter(function(video) {
-                    // Filter by type
-                    var type = video.Type || '';
-                    if (currentTypeFilter === 'series' && type !== 'Episode') return false;
-                    if (currentTypeFilter === 'movies' && type === 'Episode') return false;
-
-                    // Filter by search text
-                    if (currentFilter) {
-                        var searchLower = currentFilter.toLowerCase();
-                        var matchesName = (video.Name || '').toLowerCase().indexOf(searchLower) !== -1;
-                        var matchesSeries = (video.SeriesName || '').toLowerCase().indexOf(searchLower) !== -1;
-                        if (!matchesName && !matchesSeries) {
-                            return false;
-                        }
-                    }
-
-                    // Filter by status
-                    if (currentStatusFilter !== 'all') {
-                        var status = video.ambilightStatus;
-                        var hasExtracted = !!(status && status.HasBinary);
-                        var hasFailed = !!(status && status.error);
-                        var isPending = !hasExtracted && !hasFailed;
-
-                        if (currentStatusFilter === 'extracted' && !hasExtracted) return false;
-                        if (currentStatusFilter === 'failed' && !hasFailed) return false;
-                        if (currentStatusFilter === 'pending' && !isPending) return false;
-                    }
-
-                    return true;
-                });
+                updateStatistics();
+                const filteredVideos = allVideos.filter(function(video) { return matchesFilters(video, false); });
 
                 // Group episodes by series and season (3-level hierarchy: Series → Season → Episodes)
                 var groupedData = {};
@@ -1159,7 +1223,7 @@ the Free Software Foundation, either version 3 of the License, or
                             allEpisodes = allEpisodes.concat(series.seasons[seasonNum]);
                         });
                         var seriesExtractedCount = allEpisodes.filter(function(e) { return e.ambilightStatus?.HasBinary; }).length;
-                        var seriesFailedCount = allEpisodes.filter(function(e) { return e.ambilightStatus?.error; }).length;
+                        var seriesFailedCount = allEpisodes.filter(function(e) { return ambilightState(e) === 'failed'; }).length;
                         var seriesPendingCount = allEpisodes.length - seriesExtractedCount - seriesFailedCount;
                         
                         // Determine series status
@@ -1217,7 +1281,7 @@ the Free Software Foundation, either version 3 of the License, or
 
                             // Calculate season stats
                             var extractedCount = episodes.filter(function(e) { return e.ambilightStatus?.HasBinary; }).length;
-                            var failedCount = episodes.filter(function(e) { return e.ambilightStatus?.error; }).length;
+                            var failedCount = episodes.filter(function(e) { return ambilightState(e) === 'failed'; }).length;
                             var pendingCount = episodes.length - extractedCount - failedCount;
                             
                             // Determine season status
