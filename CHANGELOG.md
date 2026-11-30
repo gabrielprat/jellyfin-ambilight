@@ -6,6 +6,11 @@ All notable changes to the Jellyfin Ambilight Plugin will be documented in this 
 
 ### Added
 - Added support to reverse the layout of the LEDs. This can help if installation is in counterclockwise
+- **Extraction Manager statistics follow the filters** - The Extracted, Pending and Failed counters and the disk space used now cover the videos matching the type (movies/series) and search filters, with a note saying how many videos they cover. The status filter is not applied to them, so that the three counters stay meaningful.
+- **Estimated disk space for pending videos** - The Extraction Manager estimates the space the pending videos shown will take: their runtime times the average size per hour of video of the files already extracted (shown in the tooltip).
+
+### Fixed
+- **The Failed status filter of the Extraction Manager showed nothing, and series and seasons never counted failed episodes** - They read an `error` field that the status API does not return; they now use `ExtractionStatus`.
 
 ## [2.5.0] - 2026-07-27
 
