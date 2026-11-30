@@ -275,14 +275,6 @@ the Free Software Foundation, either version 3 of the License, or
                     <p class="sectionSubTitle">Manage ambilight data extraction for your video library</p>
 
                     <div style="display: flex; gap: 1em; margin-bottom: 1em; flex-wrap: wrap; align-items: center;">
-                        <button id="btnRefresh" is="emby-button" class="raised button-submit">
-                            <span class="material-icons" style="vertical-align: middle;">refresh</span>
-                            Refresh
-                        </button>
-                        <button id="btnExtractAll" is="emby-button" class="raised button-submit">
-                            <span class="material-icons" style="vertical-align: middle;">play_arrow</span>
-                            Extract All Pending
-                        </button>
                         <select id="typeFilter" is="emby-select" class="emby-select-withcolor emby-select" style="min-width: 120px;">
                             <option value="both">All Types</option>
                             <option value="series">Series Only</option>
@@ -297,6 +289,16 @@ the Free Software Foundation, either version 3 of the License, or
                             <option value="failed">Failed</option>
                         </select>
                         <input id="searchBox" type="text" is="emby-input" placeholder="Search videos..." style="flex: 1; min-width: 200px;">
+                    </div>
+                    <div style="display: flex; gap: 1em; margin-bottom: 1em; flex-wrap: wrap; align-items: center;">
+                        <button id="btnRefresh" is="emby-button" class="raised button-submit">
+                            <span class="material-icons" style="vertical-align: middle;">refresh</span>
+                            Refresh
+                        </button>
+                        <button id="btnExtractAll" is="emby-button" class="raised button-submit" title="Adds the videos matching the filters above that are not extracted yet (pending or failed) to the end of the extraction queue">
+                            <span class="material-icons" style="vertical-align: middle;">play_arrow</span>
+                            <span id="btnExtractAllLabel">Extract All Pending</span>
+                        </button>
                     </div>
 
                     <div style="display: flex; gap: 2em; margin-bottom: 1em; align-items: center; flex-wrap: wrap;">
@@ -1155,6 +1157,14 @@ the Free Software Foundation, either version 3 of the License, or
 
             // Statistics follow the type and search filters (not the status filter, which would leave only
             // one non-zero counter).
+            // Videos matching every filter that can be added to the queue (pending or failed).
+            function extractableShown() {
+                return allVideos.filter(function (v) {
+                    var state = ambilightState(v);
+                    return (state === 'pending' || state === 'failed') && matchesFilters(v, false);
+                });
+            }
+
             function updateStatistics() {
                 var shown = allVideos.filter(function (v) { return matchesFilters(v, true); });
                 var extracted = 0, failed = 0, pending = 0, usedBytes = 0, extracting = 0, queued = 0, toDo = 0;
@@ -1193,6 +1203,11 @@ the Free Software Foundation, either version 3 of the License, or
                 document.getElementById('statsPending').textContent = pending;
                 document.getElementById('statsExtracting').textContent = extracting;
                 document.getElementById('statsQueued').textContent = queued;
+
+                // The button only adds what the filters show.
+                var anyFilter = currentFilter || currentTypeFilter !== 'both' || currentStatusFilter !== 'all';
+                var extractable = extractableShown().length;
+                document.getElementById('btnExtractAllLabel').textContent = anyFilter ? 'Extract pending shown (' + extractable + ')' : 'Extract All Pending (' + extractable + ')';
                 document.getElementById('statsFailed').textContent = failed;
                 document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(usedBytes);
 
@@ -1977,30 +1992,30 @@ the Free Software Foundation, either version 3 of the License, or
             }
 
             async function extractAllPending() {
-                // Failed videos are retried too; queued and running ones keep their place.
-                const pending = allVideos.filter(function(v) {
-                    var state = ambilightState(v);
-                    return state === 'pending' || state === 'failed';
-                });
+                // Only the videos matching the filters; failed ones are retried too, queued and running
+                // ones keep their place.
+                const pending = extractableShown();
 
                 if (pending.length === 0) {
                     showToast('No pending videos to extract');
                     return;
                 }
 
-                if (!confirm('Add ' + pending.length + ' videos to the end of the extraction queue, in the configured priority order? You can reorder the queue afterwards.')) {
+                var filtered = pending.length !== allVideos.filter(function (v) { var st = ambilightState(v); return st === 'pending' || st === 'failed'; }).length;
+                if (!confirm('Add ' + pending.length + (filtered ? ' videos matching the filters' : ' videos') + ' to the end of the extraction queue, in the configured priority order? You can reorder the queue afterwards.')) {
                     return;
                 }
 
                 try {
-                    // Call the server-side batch extraction endpoint
-                    const response = await fetch('/Ambilight/ExtractAllPending', {
-                        method: 'POST',
-                        credentials: 'include'
+                    const result = await ApiClient.ajax({
+                        type: 'POST',
+                        url: ApiClient.getUrl('Ambilight/Queue'),
+                        data: JSON.stringify(pending.map(function (v) { return v.Id; })),
+                        contentType: 'application/json',
+                        dataType: 'json'
                     });
 
-                    if (response.ok) {
-                        const result = await response.json();
+                    if (result) {
                         showToast(result.Message || 'Videos added to the extraction queue');
                         loadQueue();
                         
@@ -2014,7 +2029,7 @@ the Free Software Foundation, either version 3 of the License, or
                     }
                 } catch (error) {
                     console.error('Error starting batch extraction:', error);
-                    showToast('Failed to start batch extraction: ' + error.message);
+                    showToast('Could not add the videos to the extraction queue');
                 }
             }
             

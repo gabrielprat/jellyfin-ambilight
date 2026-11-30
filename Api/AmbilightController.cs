@@ -435,6 +435,43 @@ public class AmbilightController : ControllerBase
         return Ok(response);
     }
 
+    /// <summary>
+    /// Adds the given videos that have no ambilight data yet to the end of the queue, in the configured
+    /// priority order (the Extraction Manager sends the videos matching its filters).
+    /// </summary>
+    [HttpPost("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    public ActionResult<AmbilightExtractAllResponse> AddToQueue([FromBody] List<string>? itemIds)
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        if (entryPoint?.Extractor == null)
+        {
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
+
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in itemIds ?? new List<string>())
+        {
+            if (Guid.TryParse(id, out var guid))
+            {
+                ids.Add(guid.ToString("N"));
+            }
+        }
+
+        int added = ids.Count == 0 ? 0 : entryPoint.EnqueueAllPending(ids);
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var message = added == 0
+            ? "These videos are already extracted or in the extraction queue."
+            : $"{added} videos added to the extraction queue.";
+        if (added > 0 && !ExtractionWindow.IsOpen(config, DateTime.Now))
+        {
+            message += $" They will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
+        }
+
+        return Accepted(new AmbilightExtractAllResponse { QueuedCount = added, Message = message });
+    }
+
     /// <summary>Moves a queued video to a position (0 = next).</summary>
     [HttpPost("Queue/{itemId}/Move")]
     [Authorize(Policy = "RequiresElevation")]

@@ -230,14 +230,16 @@ public class AmbilightEntryPoint : IHostedService
     /// Adds every video that has no ambilight data yet to the end of the extraction queue, in the
     /// configured priority order. Videos already queued or being extracted keep their place.
     /// </summary>
+    /// <param name="onlyIds">When given, only these videos (ids in "N" format), e.g. those shown with the
+    /// Extraction Manager's filters.</param>
     /// <returns>The number of videos added.</returns>
-    public int EnqueueAllPending()
+    public int EnqueueAllPending(ISet<string>? onlyIds = null)
     {
         if (_extractor == null) return 0;
         int added = 0;
         foreach (var item in _extractor.GetItemsNeedingExtraction())
         {
-            if (_extractor.Running.ContainsKey(item.Id) || _extractor.Queue.Contains(item.Id))
+            if ((onlyIds != null && !onlyIds.Contains(item.Id)) || _extractor.Running.ContainsKey(item.Id) || _extractor.Queue.Contains(item.Id))
             {
                 continue;
             }
