@@ -10,6 +10,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="xunit" Version="2.9.2" />
+    <!-- The plugin references Jellyfin with PrivateAssets=All, so it does not flow here; tests that touch PluginConfiguration need it at run time. -->
+    <PackageReference Include="Jellyfin.Model" Version="10.10.*" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 

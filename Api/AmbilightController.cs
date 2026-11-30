@@ -368,54 +368,114 @@ public class AmbilightController : ControllerBase
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     public ActionResult<AmbilightExtractAllResponse> ExtractAllPending()
     {
-        try
+        var entryPoint = AmbilightEntryPoint.Instance;
+        if (entryPoint?.Extractor == null)
         {
-            var taskManager = HttpContext.RequestServices.GetService<ITaskManager>();
-            if (taskManager == null)
-            {
-                return StatusCode(500, new { error = "Task manager not available" });
-            }
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
 
-            // Find the extraction task
-            var extractionTask = taskManager.ScheduledTasks
-                .FirstOrDefault(t => t.ScheduledTask is ExtractPendingAmbilightTask);
-            
-            if (extractionTask == null)
-            {
-                return StatusCode(500, new { error = "Extraction task not found. Restart Jellyfin to register the task." });
-            }
-            
-            // Check if task is already running
-            if (extractionTask.State == TaskState.Running)
-            {
-                return Ok(new AmbilightExtractAllResponse
-                {
-                    QueuedCount = 0,
-                    Message = "Extraction task is already running. Check Jellyfin Dashboard > Scheduled Tasks for progress."
-                });
-            }
+        int added = entryPoint.EnqueueAllPending();
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var message = added == 0
+            ? "Every pending video is already in the extraction queue."
+            : $"{added} videos added to the extraction queue.";
+        if (added > 0 && !ExtractionWindow.IsOpen(config, DateTime.Now))
+        {
+            message += $" They will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
+        }
 
-            // Trigger the task using the task manager
-            taskManager.Execute(extractionTask, new MediaBrowser.Model.Tasks.TaskOptions());
+        return Accepted(new AmbilightExtractAllResponse { QueuedCount = added, Message = message });
+    }
 
-            var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-            var message = ExtractionWindow.IsOpen(config, DateTime.Now)
-                ? "Extraction task started. Check Jellyfin Dashboard > Scheduled Tasks for progress."
-                : $"Extraction task started: videos will be extracted during the extraction window ({ExtractionWindow.Describe(config)}, server time).";
-            return Accepted(new AmbilightExtractAllResponse
+    /// <summary>
+    /// Extraction queue: videos being extracted, then waiting videos in order, with what the page needs
+    /// to estimate when each one will be extracted (server time, extraction window, slots).
+    /// </summary>
+    [HttpGet("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<AmbilightQueueResponse> GetQueue()
+    {
+        var entryPoint = AmbilightEntryPoint.Instance;
+        var extractor = entryPoint?.Extractor;
+        if (extractor == null || entryPoint?.Storage == null)
+        {
+            return StatusCode(500, new { error = "Ambilight service not running" });
+        }
+
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var response = new AmbilightQueueResponse
+        {
+            ServerTime = DateTimeOffset.Now,
+            WindowEnabled = config.ExtractionWindowEnabled,
+            WindowStart = config.ExtractionWindowStart,
+            WindowEnd = config.ExtractionWindowEnd,
+            WindowOpen = ExtractionWindow.IsOpen(config, DateTime.Now),
+            MaxConcurrent = config.MaxConcurrentExtractions > 0 ? config.MaxConcurrentExtractions : 1,
+        };
+
+        foreach (var (id, startedAt) in extractor.Running)
+        {
+            var item = entryPoint.Storage.GetItem(id);
+            response.Running.Add(new AmbilightQueueItem
             {
-                QueuedCount = -1, // Unknown at this point, task will count during execution
-                Message = message
+                ItemId = id,
+                Name = item?.Name ?? id,
+                StartedAt = startedAt,
+                FramesCurrent = item?.ExtractionFramesCurrent ?? 0,
+                FramesTotal = item?.ExtractionFramesTotal ?? 0,
             });
         }
-        catch (Exception ex)
+
+        foreach (var entry in extractor.Queue.Snapshot())
         {
-            return StatusCode(500, new { 
-                error = ex.Message,
-                type = ex.GetType().Name,
-                stackTrace = ex.StackTrace 
-            });
+            response.Queued.Add(new AmbilightQueueItem { ItemId = entry.ItemId, Name = entry.Name, IgnoreWindow = entry.IgnoreWindow, AddedAt = entry.AddedAt });
         }
+
+        return Ok(response);
+    }
+
+    /// <summary>Moves a queued video to a position (0 = next).</summary>
+    [HttpPost("Queue/{itemId}/Move")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult MoveInQueue([FromRoute, Required] string itemId, [FromQuery, Required] int position)
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        if (extractor == null || !Guid.TryParse(itemId, out var guid))
+        {
+            return NotFound();
+        }
+
+        return extractor.MoveInQueue(guid.ToString("N"), position) ? NoContent() : NotFound();
+    }
+
+    /// <summary>Removes a video from the queue (it goes back to pending).</summary>
+    [HttpDelete("Queue/{itemId}")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult RemoveFromQueue([FromRoute, Required] string itemId)
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        if (extractor == null || !Guid.TryParse(itemId, out var guid))
+        {
+            return NotFound();
+        }
+
+        return extractor.Dequeue(guid.ToString("N")) ? NoContent() : NotFound();
+    }
+
+    /// <summary>Empties the queue. Running extractions continue.</summary>
+    [HttpDelete("Queue")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<AmbilightExtractAllResponse> ClearQueue()
+    {
+        var extractor = AmbilightEntryPoint.Instance?.Extractor;
+        int removed = extractor?.ClearQueue() ?? 0;
+        return Ok(new AmbilightExtractAllResponse { QueuedCount = removed, Message = $"{removed} videos removed from the extraction queue." });
     }
 
     /// <summary>
@@ -466,7 +526,7 @@ public class AmbilightController : ControllerBase
             {
                 ItemId = guid,
                 ItemName = item.Name,
-                Message = "Extraction started in background"
+                Message = "Added at the top of the extraction queue"
             });
         }
         catch (Exception ex)
@@ -828,6 +888,45 @@ public class AmbilightExtractResponse
     public Guid ItemId { get; set; }
     public string? ItemName { get; set; }
     public string? Message { get; set; }
+}
+
+public class AmbilightQueueResponse
+{
+    public DateTimeOffset ServerTime { get; set; }
+
+    public bool WindowEnabled { get; set; }
+
+    public string? WindowStart { get; set; }
+
+    public string? WindowEnd { get; set; }
+
+    public bool WindowOpen { get; set; }
+
+    public int MaxConcurrent { get; set; }
+
+    /// <summary>Videos being extracted.</summary>
+    public List<AmbilightQueueItem> Running { get; set; } = new();
+
+    /// <summary>Videos waiting, in the order they will start.</summary>
+    public List<AmbilightQueueItem> Queued { get; set; } = new();
+}
+
+public class AmbilightQueueItem
+{
+    public string ItemId { get; set; } = string.Empty;
+
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>Started by the user for this video: may start outside the extraction window.</summary>
+    public bool IgnoreWindow { get; set; }
+
+    public DateTimeOffset? AddedAt { get; set; }
+
+    public DateTimeOffset? StartedAt { get; set; }
+
+    public ulong FramesCurrent { get; set; }
+
+    public ulong FramesTotal { get; set; }
 }
 
 public class AmbilightExtractAllResponse

@@ -37,6 +37,9 @@ public class AmbilightExtractorService
     private readonly object _concurrencyLock = new object();
     private int _activeExtractions = 0;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeTokens = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _startedAt = new();
+    private readonly SemaphoreSlim _wake = new(0);
+    private bool _loggedWindowWait;
 
     public AmbilightExtractorService(
         ILogger<AmbilightExtractorService> logger,
@@ -50,6 +53,7 @@ public class AmbilightExtractorService
         _storage = storage;
         _config = config;
         _extractorCore = extractorCore;
+        Queue = new ExtractionQueue(() => Path.Combine(_storage.DataFolder, "extraction-queue.json"));
     }
 
     private PluginConfiguration Config => Plugin.Instance?.Configuration ?? _config;
@@ -249,67 +253,193 @@ public class AmbilightExtractorService
         return pendingItems;
     }
 
+    /// <summary>Videos waiting for extraction, in order. Running extractions are not in it.</summary>
+    public ExtractionQueue Queue { get; }
+
+    /// <summary>Ids of the videos being extracted, with their start time.</summary>
+    public IReadOnlyDictionary<string, DateTimeOffset> Running => _startedAt;
+
     /// <summary>
-    /// Runs the in-process extractor for a single item.
+    /// Adds a video to the extraction queue (at the end, or at the front when the user asked for that
+    /// video). Does nothing for a video that is being extracted.
     /// </summary>
-    /// <param name="item">Item to extract.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <param name="ignoreWindow">Start even outside the extraction window (single item started by the user).</param>
-    public async Task RunExtractorForItemAsync(AmbilightItem item, CancellationToken cancellationToken, bool ignoreWindow = false)
+    /// <returns>True when the video was added or moved.</returns>
+    public bool Enqueue(AmbilightItem item, bool atFront = false, bool ignoreWindow = false)
     {
-        var maxConcurrent = Config.MaxConcurrentExtractions > 0 ? Config.MaxConcurrentExtractions : 1;
-        var loggedWait = false;
-        var loggedWindowWait = false;
-        var incrementedActive = false;
-        
-        // Link the provided token with our own token so we can cancel specific items
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _activeTokens[item.Id] = linkedCts;
-        
-        try
+        if (_activeTokens.ContainsKey(item.Id))
         {
-            while (true)
-        {
-            linkedCts.Token.ThrowIfCancellationRequested();
-
-                // Outside the extraction window, wait for it to open. This is checked only before
-                // starting, so an extraction running when the window closes is finished.
-                if (!ignoreWindow && !ExtractionWindow.IsOpen(Config, DateTime.Now))
-                {
-                    if (!loggedWindowWait)
-                    {
-                        _logger.LogInformation("[Ambilight] Outside the extraction window ({Window}); {ItemName} waits for it to open", ExtractionWindow.Describe(Config), item.Name);
-                        item.ExtractionStatus = "queued";
-                        _storage.SaveOrUpdateItem(item);
-                        loggedWindowWait = true;
-                    }
-
-                    await Task.Delay(TimeSpan.FromSeconds(30), linkedCts.Token).ConfigureAwait(false);
-                    continue;
-                }
-
-                lock (_concurrencyLock)
-                {
-                    if (_activeExtractions < maxConcurrent)
-                    {
-                        _activeExtractions++;
-                        incrementedActive = true;
-                        break;
-                    }
-                }
-            if (!loggedWait)
-            {
-                _logger.LogInformation("[Ambilight] Max concurrent {Max} reached; waiting turn for {ItemName}", maxConcurrent, item.Name);
-                
-                // Set status to queued
-                item.ExtractionStatus = "queued";
-                _storage.SaveOrUpdateItem(item);
-                
-                loggedWait = true;
-            }
-            await Task.Delay(1000, linkedCts.Token).ConfigureAwait(false);
+            return false;
         }
 
+        bool changed = Queue.Add(item.Id, item.Name, atFront, ignoreWindow);
+        if (item.ExtractionStatus != "queued")
+        {
+            item.ExtractionStatus = "queued";
+            _storage.SaveOrUpdateItem(item);
+        }
+
+        Wake();
+        return changed;
+    }
+
+    /// <summary>Removes a video from the queue; it goes back to pending.</summary>
+    public bool Dequeue(string itemId)
+    {
+        if (!Queue.Remove(itemId))
+        {
+            return false;
+        }
+
+        MarkPending(itemId);
+        Wake();
+        return true;
+    }
+
+    /// <summary>Empties the queue; the videos go back to pending. Running extractions continue.</summary>
+    public int ClearQueue()
+    {
+        var ids = Queue.Clear();
+        foreach (var id in ids)
+        {
+            MarkPending(id);
+        }
+
+        return ids.Count;
+    }
+
+    /// <summary>Moves a queued video to a position (0 = next).</summary>
+    public bool MoveInQueue(string itemId, int position)
+    {
+        bool moved = Queue.Move(itemId, position);
+        Wake();
+        return moved;
+    }
+
+    /// <summary>Wakes the queue worker (a slot was freed, the queue or the settings changed).</summary>
+    public void Wake()
+    {
+        if (_wake.CurrentCount == 0)
+        {
+            _wake.Release();
+        }
+    }
+
+    /// <summary>
+    /// Reloads the queue saved before a restart (after <see cref="AmbilightStorageService.CleanupStuckExtractions"/>):
+    /// videos still without ambilight data are queued again, in the same order.
+    /// </summary>
+    public void RestoreQueue()
+    {
+        Queue.Load(entry =>
+        {
+            var item = _storage.GetItem(entry.ItemId);
+            if (item == null || string.IsNullOrEmpty(item.FilePath) || !File.Exists(item.FilePath) || _storage.BinaryExists(item.Id))
+            {
+                return false;
+            }
+
+            item.ExtractionStatus = "queued";
+            _storage.SaveOrUpdateItem(item);
+            return true;
+        });
+
+        if (Queue.Count > 0)
+        {
+            _logger.LogInformation("[Ambilight] Restored {Count} videos in the extraction queue", Queue.Count);
+        }
+    }
+
+    /// <summary>
+    /// Starts queued videos, in order, while extraction slots are free (Max concurrent extractions).
+    /// Outside the extraction window only the videos the user started explicitly may start; a running
+    /// extraction is never stopped by the window.
+    /// </summary>
+    public async Task RunQueueAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                StartQueuedItems(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[Ambilight] Extraction queue error");
+            }
+
+            try
+            {
+                // Woken when something changes; the timeout catches the extraction window opening.
+                await _wake.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private void StartQueuedItems(CancellationToken cancellationToken)
+    {
+        var maxConcurrent = Config.MaxConcurrentExtractions > 0 ? Config.MaxConcurrentExtractions : 1;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            lock (_concurrencyLock)
+            {
+                if (_activeExtractions >= maxConcurrent)
+                {
+                    return;
+                }
+            }
+
+            bool windowOpen = ExtractionWindow.IsOpen(Config, DateTime.Now);
+            var entry = Queue.TakeNext(windowOpen);
+            if (entry == null)
+            {
+                if (!windowOpen && Queue.Count > 0 && !_loggedWindowWait)
+                {
+                    _logger.LogInformation("[Ambilight] Outside the extraction window ({Window}); {Count} queued videos wait for it to open", ExtractionWindow.Describe(Config), Queue.Count);
+                    _loggedWindowWait = true;
+                }
+
+                return;
+            }
+
+            _loggedWindowWait = false;
+            var item = _storage.GetItem(entry.ItemId);
+            if (item == null || string.IsNullOrEmpty(item.FilePath) || _activeTokens.ContainsKey(entry.ItemId))
+            {
+                continue;
+            }
+
+            lock (_concurrencyLock)
+            {
+                _activeExtractions++;
+            }
+
+            _ = Task.Run(() => RunReservedAsync(item, cancellationToken), CancellationToken.None);
+        }
+    }
+
+    private void MarkPending(string itemId)
+    {
+        var item = _storage.GetItem(itemId);
+        if (item != null && item.ExtractionStatus == "queued")
+        {
+            item.ExtractionStatus = "pending";
+            _storage.SaveOrUpdateItem(item);
+        }
+    }
+
+    /// <summary>Extracts one video in a slot already counted in <see cref="_activeExtractions"/>.</summary>
+    private async Task RunReservedAsync(AmbilightItem item, CancellationToken cancellationToken)
+    {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _activeTokens[item.Id] = linkedCts;
+        _startedAt[item.Id] = DateTimeOffset.UtcNow;
+
+        try
+        {
             var binPath = _storage.GetBinaryPath(item.Id);
             
             // Ensure data folder exists
@@ -382,14 +512,14 @@ public class AmbilightExtractorService
         {
             item.ExtractionAttempts += 1;
             _storage.SaveOrUpdateItem(item);
-            if (incrementedActive)
+            lock (_concurrencyLock)
             {
-                lock (_concurrencyLock)
-                {
-                    _activeExtractions--;
-                }
+                _activeExtractions--;
             }
+
             _activeTokens.TryRemove(item.Id, out _);
+            _startedAt.TryRemove(item.Id, out _);
+            Wake();
         }
     }
 

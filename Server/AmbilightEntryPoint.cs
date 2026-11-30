@@ -120,6 +120,10 @@ public class AmbilightEntryPoint : IHostedService
 
         _cts = new CancellationTokenSource();
 
+        // Extraction queue: reload what was waiting before the restart, then start the worker.
+        _extractor.RestoreQueue();
+        _ = Task.Run(() => _extractor.RunQueueAsync(_cts.Token), CancellationToken.None);
+
         // Subscribe to playback events
         _sessionManager.PlaybackStart += OnPlaybackStart;
         _sessionManager.PlaybackStopped += OnPlaybackStopped;
@@ -202,8 +206,10 @@ public class AmbilightEntryPoint : IHostedService
 
             _storage.SaveOrUpdateItem(ambiItem);
 
-            // Run extraction now: a single item started by the user ignores the extraction window.
-            await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None, ignoreWindow: true);
+            // A single item started by the user goes to the front of the queue and ignores the
+            // extraction window: it starts as soon as an extraction slot is free.
+            _extractor.Enqueue(ambiItem, atFront: true, ignoreWindow: true);
+            await Task.CompletedTask.ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -217,7 +223,33 @@ public class AmbilightEntryPoint : IHostedService
     public bool CancelExtraction(string itemId)
     {
         if (_extractor == null) return false;
-        return _extractor.CancelExtraction(itemId);
+        return _extractor.Dequeue(itemId) || _extractor.CancelExtraction(itemId);
+    }
+
+    /// <summary>
+    /// Adds every video that has no ambilight data yet to the end of the extraction queue, in the
+    /// configured priority order. Videos already queued or being extracted keep their place.
+    /// </summary>
+    /// <returns>The number of videos added.</returns>
+    public int EnqueueAllPending()
+    {
+        if (_extractor == null) return 0;
+        int added = 0;
+        foreach (var item in _extractor.GetItemsNeedingExtraction())
+        {
+            if (_extractor.Running.ContainsKey(item.Id) || _extractor.Queue.Contains(item.Id))
+            {
+                continue;
+            }
+
+            if (_extractor.Enqueue(item))
+            {
+                added++;
+            }
+        }
+
+        _logger.LogInformation("[Ambilight] Added {Count} videos to the extraction queue", added);
+        return added;
     }
 
     private void OnItemAdded(object? sender, ItemChangeEventArgs e)
@@ -291,9 +323,10 @@ public class AmbilightEntryPoint : IHostedService
                 {
                     if (Config.Debug)
                     {
-                        _logger.LogInformation("[Ambilight] Starting extraction for new item: {ItemName}", e.Item.Name);
+                        _logger.LogInformation("[Ambilight] Queueing extraction for new item: {ItemName}", e.Item.Name);
                     }
-                    await _extractor.RunExtractorForItemAsync(ambiItem, _cts?.Token ?? CancellationToken.None);
+                    _extractor.Enqueue(ambiItem);
+                    await Task.CompletedTask.ConfigureAwait(false);
                 }
                 else
                 {

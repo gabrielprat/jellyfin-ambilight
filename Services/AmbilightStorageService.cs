@@ -35,6 +35,9 @@ public class AmbilightStorageService
 
     private PluginConfiguration Config => Plugin.Instance?.Configuration ?? _config;
 
+    /// <summary>Folder holding the metadata and ambilight files.</summary>
+    public string DataFolder => GetDataFolder();
+
     private string GetDataFolder()
     {
         var folder = Config.AmbilightDataFolder?.Trim();

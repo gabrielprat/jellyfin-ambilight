@@ -29,8 +29,6 @@ public class ExtractPendingAmbilightTask : IScheduledTask
     private readonly ILibraryManager _libraryManager;
     private readonly PluginConfiguration _config;
 
-    private AmbilightStorageService? _storage;
-    private AmbilightExtractorService? _extractor;
 
     public ExtractPendingAmbilightTask(
         ILogger<ExtractPendingAmbilightTask> logger,
@@ -55,73 +53,53 @@ public class ExtractPendingAmbilightTask : IScheduledTask
 
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("[Ambilight] Starting scheduled extraction task");
-
-        // Initialize services if needed
-        if (_storage == null || _extractor == null)
+        // Pending videos go to the plugin's extraction queue, which extracts them in order (and
+        // within the extraction window, if one is set). The task follows them until they are done,
+        // so that the dashboard shows the progress; cancelling the task removes them from the queue.
+        var entryPoint = Server.AmbilightEntryPoint.Instance;
+        var extractor = entryPoint?.Extractor;
+        if (entryPoint == null || extractor == null)
         {
-            // Use Jellyfin's injected logger factory (see AmbilightEntryPoint) so extraction
-            // logs reach the server log rather than a private stdout-only pipeline.
-            var storageLogger = _loggerFactory.CreateLogger<AmbilightStorageService>();
-            var extractorLogger = _loggerFactory.CreateLogger<AmbilightExtractorService>();
-            var extractorCoreLogger = _loggerFactory.CreateLogger<AmbilightInProcessExtractor>();
-
-            _storage = new AmbilightStorageService(storageLogger, Config);
-            var extractorCore = new AmbilightInProcessExtractor(extractorCoreLogger, Config);
-            _extractor = new AmbilightExtractorService(extractorLogger, _libraryManager, _storage, Config, extractorCore);
-        }
-
-        // Get all items needing extraction
-        var pendingItems = _extractor.GetItemsNeedingExtraction().ToList();
-        
-        if (pendingItems.Count == 0)
-        {
-            _logger.LogInformation("[Ambilight] No pending items to extract");
+            _logger.LogWarning("[Ambilight] Extraction service not running; nothing queued");
             progress.Report(100);
             return;
         }
 
-        _logger.LogInformation("[Ambilight] Found {Count} items needing extraction", pendingItems.Count);
-
-        var total = pendingItems.Count;
-        var completed = 0;
-
-        var maxConcurrent = Config.MaxConcurrentExtractions > 0 ? Config.MaxConcurrentExtractions : 1;
-        var parallelOptions = new ParallelOptions
+        var ids = extractor.GetItemsNeedingExtraction().Select(i => i.Id).ToList();
+        int added = entryPoint.EnqueueAllPending();
+        _logger.LogInformation("[Ambilight] Scheduled extraction: {Count} videos pending, {Added} added to the queue", ids.Count, added);
+        if (ids.Count == 0)
         {
-            MaxDegreeOfParallelism = maxConcurrent,
-            CancellationToken = cancellationToken
-        };
+            progress.Report(100);
+            return;
+        }
 
-        await Parallel.ForEachAsync(pendingItems, parallelOptions, async (item, token) =>
+        try
         {
-            try
+            while (true)
             {
-                _logger.LogInformation("[Ambilight] Queueing extraction for: {ItemName}", item.Name);
+                int remaining = ids.Count(id => extractor.Queue.Contains(id) || extractor.Running.ContainsKey(id));
+                progress.Report((double)(ids.Count - remaining) / ids.Count * 100.0);
+                if (remaining == 0)
+                {
+                    break;
+                }
 
-                await _extractor.RunExtractorForItemAsync(item, token);
-                
-                var currentCompleted = Interlocked.Increment(ref completed);
-                var progressPercent = (double)currentCompleted / total * 100.0;
-                progress.Report(progressPercent);
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (var id in ids)
             {
-                _logger.LogInformation("[Ambilight] Extraction cancelled for {ItemName}", item.Name);
-                throw;
+                extractor.Dequeue(id);
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "[Ambilight] Failed to extract {ItemName}, continuing with next item", item.Name);
-                var currentCompleted = Interlocked.Increment(ref completed);
-                var progressPercent = (double)currentCompleted / total * 100.0;
-                progress.Report(progressPercent);
-            }
-        });
 
-        _logger.LogInformation("[Ambilight] Extraction task completed: {Completed}/{Total} items processed", 
-            completed, total);
-        
+            _logger.LogInformation("[Ambilight] Scheduled extraction cancelled: its videos were removed from the queue");
+            throw;
+        }
+
+        _logger.LogInformation("[Ambilight] Scheduled extraction completed: {Count} videos processed", ids.Count);
         progress.Report(100);
     }
 
