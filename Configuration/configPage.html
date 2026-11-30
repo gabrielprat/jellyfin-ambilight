@@ -357,13 +357,13 @@ the Free Software Foundation, either version 3 of the License, or
                         <table class="tblLibrary" style="width: 100%;">
                             <thead>
                                 <tr>
-                                    <th>Title</th>
-                                    <th>Added Date</th>
-                                    <th>Status</th>
+                                    <th class="sortableHeader" data-sort="title" title="Sort by title">Title</th>
+                                    <th class="sortableHeader" data-sort="added" title="Sort by date added">Added Date</th>
+                                    <th class="sortableHeader" data-sort="status" title="Sort by status">Status</th>
                                     <th>Format</th>
                                     <th>Logic</th>
-                                    <th>Size</th>
-                                    <th title="Estimated extraction time with the current settings">Est. time</th>
+                                    <th class="sortableHeader" data-sort="size" title="Sort by size">Size</th>
+                                    <th class="sortableHeader" data-sort="est" title="Sort by estimated extraction time with the current settings">Est. time</th>
                                     <th>Action</th>
                                 </tr>
                             </thead>
@@ -593,6 +593,14 @@ the Free Software Foundation, either version 3 of the License, or
             let allVideos = [];
             let currentFilter = '';
             let currentStatusFilter = 'all';
+            // Sort of the Extraction Manager list, kept in the browser. Default: newest first.
+            let listSort = (function () {
+                try {
+                    var saved = JSON.parse(localStorage.getItem('ambilight.managerSort') || 'null');
+                    if (saved && saved.key && saved.dir) return saved;
+                } catch (e) { }
+                return { key: 'added', dir: 'desc' };
+            })();
             let currentTypeFilter = 'both';
             let extractingIds = {};
             let pollingInterval = null;
@@ -1458,10 +1466,34 @@ the Free Software Foundation, either version 3 of the License, or
                     });
                 });
                 
-                // Sort by date, newest first
+                // Sort by the selected column (series use their episodes: newest date, worst status,
+                // total size and remaining time); videos without a value go last.
+                var statusRank = { extracting: 0, queued: 1, failed: 2, pending: 3, extracted: 4 };
+                function sortValue(item) {
+                    var videos = item.type === 'series'
+                        ? Object.keys(item.data.seasons).reduce(function (all, k) { return all.concat(item.data.seasons[k]); }, [])
+                        : [item.data];
+                    switch (listSort.key) {
+                        case 'title': return item.type === 'series' ? item.data.name : (item.data.Name || '');
+                        case 'status': return Math.min.apply(null, videos.map(function (v) { return statusRank[ambilightState(v)]; }));
+                        case 'size': return videos.reduce(function (sum, v) { return sum + binarySize(v); }, 0) || null;
+                        case 'est':
+                            var known = videos.filter(function (v) { return ambilightState(v) !== 'extracted' && v.ambilightStatus && v.ambilightStatus.EstimatedExtractionSeconds != null; });
+                            return known.length ? known.reduce(function (sum, v) { return sum + v.ambilightStatus.EstimatedExtractionSeconds; }, 0) : null;
+                        default: return item.sortDate.getTime();
+                    }
+                }
+                mixedItems.forEach(function (item) { item.sortValue = sortValue(item); });
+                var sortDir = listSort.dir === 'asc' ? 1 : -1;
                 mixedItems.sort(function(a, b) {
-                    return b.sortDate - a.sortDate;
+                    var x = a.sortValue, y = b.sortValue;
+                    if (x == null && y == null) return 0;
+                    if (x == null) return 1;
+                    if (y == null) return -1;
+                    var c = typeof x === 'string' ? x.localeCompare(y, undefined, { sensitivity: 'base', numeric: true }) : x - y;
+                    return c * sortDir;
                 });
+                updateSortHeaders();
 
                 // Render mixed items in sorted order
                 mixedItems.forEach(function(item) {
@@ -1529,7 +1561,7 @@ the Free Software Foundation, either version 3 of the License, or
 
                         // Season header rows (level 2) and episode rows (level 3)
                         seasonKeys.forEach(function(seasonNumber) {
-                            var episodes = series.seasons[seasonNumber];
+                            var episodes = series.seasons[seasonNumber].slice().sort(function (a, b) { return (a.IndexNumber || 0) - (b.IndexNumber || 0); });
                             var seasonName = 'Season ' + seasonNumber;
 
                             // Calculate season stats
@@ -2174,7 +2206,7 @@ the Free Software Foundation, either version 3 of the License, or
                 tl.queued.forEach(function (e, i) {
                     var waiting = e.item.IgnoreWindow ? 'Queued (started by you)'
                         : (q.WindowEnabled && !q.WindowOpen ? 'Queued, waits for the window' : 'Queued');
-                    html += '<tr><td>' + (i + 1) + '</td><td>' + escapeHtml(e.item.Name) + '</td><td>' + waiting + '</td>' +
+                    html += '<tr class="queueRow" draggable="true" data-id="' + escapeHtml(e.item.ItemId) + '" data-index="' + i + '" title="Drag to reorder"><td style="cursor:grab;white-space:nowrap;"><span class="material-icons" style="font-size:1.1em;vertical-align:middle;opacity:0.6;">drag_indicator</span>' + (i + 1) + '</td><td>' + escapeHtml(e.item.Name) + '</td><td>' + waiting + '</td>' +
                         '<td>' + (e.duration != null ? formatDuration(e.duration) : '?') + '</td>' +
                         '<td>' + formatServerTime(e.start, tl.offset, tl.now) + '</td><td>' + formatServerTime(e.end, tl.offset, tl.now) + '</td><td style="white-space:nowrap;">' +
                         queueButton('top', e.item.ItemId, 'vertical_align_top', 'Move to the top', i === 0) +
@@ -2189,6 +2221,9 @@ the Free Software Foundation, either version 3 of the License, or
             }
 
             function loadQueue() {
+                if (queueDrag) {
+                    return Promise.resolve(); // do not rebuild the table under the mouse
+                }
                 return ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('Ambilight/Queue'), dataType: 'json' }).then(function (q) {
                     queueData = q;
                     // Keep the list in step with the queue, and follow the progress of these videos.
@@ -2222,6 +2257,85 @@ the Free Software Foundation, either version 3 of the License, or
                     renderQueue();
                 });
             }
+
+            // Drag a waiting video to reorder the queue. The drop position is before or after the row
+            // under the mouse, depending on which half of it the mouse is over.
+            var queueDrag = null;
+
+            function clearDropMarks() {
+                document.querySelectorAll('#queueContent .queueRow').forEach(function (r) {
+                    r.style.boxShadow = '';
+                });
+            }
+
+            var queueContentEl = document.getElementById('queueContent');
+            queueContentEl.addEventListener('dragstart', function (e) {
+                var row = e.target.closest && e.target.closest('.queueRow');
+                if (!row) return;
+                queueDrag = { id: row.getAttribute('data-id'), from: parseInt(row.getAttribute('data-index'), 10) };
+                row.style.opacity = '0.4';
+                e.dataTransfer.effectAllowed = 'move';
+                try { e.dataTransfer.setData('text/plain', queueDrag.id); } catch (err) { }
+            });
+            queueContentEl.addEventListener('dragover', function (e) {
+                if (!queueDrag) return;
+                var row = e.target.closest && e.target.closest('.queueRow');
+                if (!row) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                var rect = row.getBoundingClientRect();
+                var after = e.clientY > rect.top + rect.height / 2;
+                clearDropMarks();
+                row.style.boxShadow = after ? 'inset 0 -3px 0 #00a4dc' : 'inset 0 3px 0 #00a4dc';
+                queueDrag.target = parseInt(row.getAttribute('data-index'), 10) + (after ? 1 : 0);
+            });
+            queueContentEl.addEventListener('drop', function (e) {
+                if (!queueDrag) return;
+                e.preventDefault();
+                var drag = queueDrag;
+                queueDrag = null;
+                clearDropMarks();
+                if (drag.target == null) { renderQueue(); return; }
+                // Position in the queue once the dragged video is taken out of it.
+                var position = drag.target > drag.from ? drag.target - 1 : drag.target;
+                if (position === drag.from) { renderQueue(); return; }
+                ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('Ambilight/Queue/' + drag.id + '/Move', { position: position }) })
+                    .then(loadQueue)
+                    .catch(function () { showToast('Could not change the queue'); loadQueue(); });
+            });
+            queueContentEl.addEventListener('dragend', function () {
+                if (queueDrag) {
+                    queueDrag = null;
+                    clearDropMarks();
+                    renderQueue();
+                }
+            });
+
+            function updateSortHeaders() {
+                document.querySelectorAll('.sortableHeader').forEach(function (th) {
+                    var label = th.getAttribute('data-label') || th.textContent;
+                    th.setAttribute('data-label', label);
+                    var active = th.getAttribute('data-sort') === listSort.key;
+                    th.textContent = label + (active ? (listSort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+                    th.style.cursor = 'pointer';
+                    th.style.userSelect = 'none';
+                    th.style.whiteSpace = 'nowrap';
+                });
+            }
+
+            document.querySelectorAll('.sortableHeader').forEach(function (th) {
+                th.addEventListener('click', function () {
+                    var key = th.getAttribute('data-sort');
+                    if (listSort.key === key) {
+                        listSort.dir = listSort.dir === 'asc' ? 'desc' : 'asc';
+                    } else {
+                        // Text sorts A to Z first; dates, sizes and times largest first; status by urgency.
+                        listSort = { key: key, dir: key === 'title' || key === 'status' ? 'asc' : 'desc' };
+                    }
+                    try { localStorage.setItem('ambilight.managerSort', JSON.stringify(listSort)); } catch (e) { }
+                    renderVideoList();
+                });
+            });
 
             function startQueueRefresh() {
                 if (queueTimer) return;
