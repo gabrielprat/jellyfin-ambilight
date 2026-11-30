@@ -291,7 +291,9 @@ the Free Software Foundation, either version 3 of the License, or
                         <select id="statusFilter" is="emby-select" class="emby-select-withcolor emby-select" style="min-width: 120px;">
                             <option value="all">All Status</option>
                             <option value="extracted">Extracted</option>
-                            <option value="pending">Pending</option>
+                            <option value="extracting">In progress</option>
+                            <option value="queued">Queued</option>
+                            <option value="pending">Pending (not queued)</option>
                             <option value="failed">Failed</option>
                         </select>
                         <input id="searchBox" type="text" is="emby-input" placeholder="Search videos..." style="flex: 1; min-width: 200px;">
@@ -302,7 +304,15 @@ the Free Software Foundation, either version 3 of the License, or
                             <span class="material-icons" style="color: #4ade80; vertical-align: middle;">check_circle</span>
                             <span id="statsExtracted">0</span> Extracted
                         </div>
-                        <div style="padding: 0.5em;">
+                        <div style="padding: 0.5em;" title="Being extracted now">
+                            <span class="material-icons" style="color: #3b82f6; vertical-align: middle;">sync</span>
+                            <span id="statsExtracting">0</span> In progress
+                        </div>
+                        <div style="padding: 0.5em;" title="In the extraction queue, waiting for their turn">
+                            <span class="material-icons" style="color: #a855f7; vertical-align: middle;">schedule</span>
+                            <span id="statsQueued">0</span> Queued
+                        </div>
+                        <div style="padding: 0.5em;" title="Not extracted and not in the queue">
                             <span class="material-icons" style="color: #fbbf24; vertical-align: middle;">pending</span>
                             <span id="statsPending">0</span> Pending
                         </div>
@@ -310,9 +320,9 @@ the Free Software Foundation, either version 3 of the License, or
                             <span class="material-icons" style="color: #ef4444; vertical-align: middle;">error</span>
                             <span id="statsFailed">0</span> Failed
                         </div>
-                        <div style="padding: 0.5em;" title="Estimated time to extract the pending videos shown (type and search filters applied) with the current settings, one at a time. Kinds of video not measured yet are not counted: use 'Detect best extraction method' in Settings.">
+                        <div style="padding: 0.5em;" title="Estimated time to extract the videos shown that are not extracted yet (in progress, queued and pending) (type and search filters applied) with the current settings, one at a time. Kinds of video not measured yet are not counted: use 'Detect best extraction method' in Settings.">
                             <span class="material-icons" style="vertical-align: middle;">schedule</span>
-                            Pending extraction time: <strong id="statsEstimate">-</strong>
+                            Remaining extraction time: <strong id="statsEstimate">-</strong>
                         </div>
                         <div style="padding: 0.5em; margin-left: auto; white-space: nowrap; text-align: right;">
                             <div title="Size of the ambilight files of the extracted videos shown (type and search filters applied).">
@@ -320,12 +330,22 @@ the Free Software Foundation, either version 3 of the License, or
                                 <strong id="statsBinaryDiskUsage">0 MB</strong>
                             </div>
                             <div id="statsPendingDiskWrapper" title="">
-                                Estimated disk space for pending:
+                                Estimated disk space for the rest:
                                 <strong id="statsPendingDisk">-</strong>
                             </div>
                         </div>
                     </div>
                     <div id="statsFilterNote" class="fieldDescription" style="display: none; margin-top: -0.75em; margin-bottom: 1em;"></div>
+
+                    <details id="queuePanel" open style="margin-bottom: 1.5em;">
+                        <summary style="cursor: pointer; font-weight: 500; font-size: 1.05em; padding: 0.3em 0;">Extraction queue <span id="queueSummary" style="font-weight: normal; opacity: 0.7;"></span></summary>
+                        <div id="queueWindowNote" class="fieldDescription" style="margin: 0.5em 0;"></div>
+                        <div id="queueContent" style="margin-top: 0.5em;"><div class="fieldDescription">Loading...</div></div>
+                        <div style="margin-top: 0.5em; display: flex; gap: 1em; align-items: center; flex-wrap: wrap;">
+                            <button id="btnClearQueue" is="emby-button" type="button" class="raised button-cancel" style="display: none;">Clear queue</button>
+                            <span class="fieldDescription">Times are estimates from the measured extraction speeds (Settings &gt; Detect best extraction method), in the server's time zone.</span>
+                        </div>
+                    </details>
 
                     <div id="loadingMessage" style="text-align: center; padding: 2em;">
                         <p>Loading library...</p>
@@ -926,12 +946,14 @@ the Free Software Foundation, either version 3 of the License, or
                     document.getElementById('settingsTab').style.display = 'block';
                     document.getElementById('managerTab').style.display = 'none';
                     stopPolling(); // Stop polling when leaving manager tab
+                    stopQueueRefresh();
                 } else {
                     document.getElementById('settingsTab').style.display = 'none';
                     document.getElementById('managerTab').style.display = 'block';
                     if (allVideos.length === 0) {
                         loadLibrary();
                     }
+                    startQueueRefresh();
                 }
             });
 
@@ -1056,6 +1078,7 @@ the Free Software Foundation, either version 3 of the License, or
 
                     updateStatistics();
                     renderVideoList();
+                    loadQueue();
 
                     document.getElementById('loadingMessage').style.display = 'none';
                     document.getElementById('videoList').style.display = 'block';
@@ -1088,10 +1111,12 @@ the Free Software Foundation, either version 3 of the License, or
                 return (bytes / oneMb).toFixed(2) + ' MB';
             }
 
-            // 'extracted' (a file exists), 'failed' (last extraction failed, no file) or 'pending'
-            // (not extracted yet, including queued and extracting).
+            // 'extracting', 'queued' (in the extraction queue), 'extracted' (a file exists), 'failed'
+            // (last extraction failed, no file) or 'pending' (none of these).
             function ambilightState(video) {
                 var status = video.ambilightStatus;
+                if (status && status.ExtractionStatus === 'extracting') return 'extracting';
+                if (status && status.ExtractionStatus === 'queued') return 'queued';
                 if (status && status.HasBinary) return 'extracted';
                 if (status && status.ExtractionStatus === 'failed') return 'failed';
                 return 'pending';
@@ -1132,7 +1157,7 @@ the Free Software Foundation, either version 3 of the License, or
             // one non-zero counter).
             function updateStatistics() {
                 var shown = allVideos.filter(function (v) { return matchesFilters(v, true); });
-                var extracted = 0, failed = 0, pending = 0, usedBytes = 0;
+                var extracted = 0, failed = 0, pending = 0, usedBytes = 0, extracting = 0, queued = 0, toDo = 0;
                 var pendingSeconds = 0, pendingRuntime = 0, pendingWithEstimate = 0, pendingWithoutRuntime = 0;
                 shown.forEach(function (video) {
                     var state = ambilightState(video);
@@ -1142,7 +1167,10 @@ the Free Software Foundation, either version 3 of the License, or
                     } else if (state === 'failed') {
                         failed++;
                     } else {
-                        pending++;
+                        if (state === 'extracting') extracting++;
+                        else if (state === 'queued') queued++;
+                        else pending++;
+                        toDo++;
                         var status = video.ambilightStatus;
                         if (status && status.EstimatedExtractionSeconds != null) {
                             var est = status.EstimatedExtractionSeconds;
@@ -1163,16 +1191,18 @@ the Free Software Foundation, either version 3 of the License, or
 
                 document.getElementById('statsExtracted').textContent = extracted;
                 document.getElementById('statsPending').textContent = pending;
+                document.getElementById('statsExtracting').textContent = extracting;
+                document.getElementById('statsQueued').textContent = queued;
                 document.getElementById('statsFailed').textContent = failed;
                 document.getElementById('statsBinaryDiskUsage').textContent = formatDiskSize(usedBytes);
 
                 var estimateText;
-                if (pending === 0) {
-                    estimateText = 'nothing pending';
+                if (toDo === 0) {
+                    estimateText = 'nothing left';
                 } else {
                     estimateText = pendingWithEstimate > 0 ? formatDuration(pendingSeconds) : '?';
-                    if (pendingWithEstimate < pending) {
-                        estimateText += ' (' + pendingWithEstimate + ' of ' + pending + ' videos measured)';
+                    if (pendingWithEstimate < toDo) {
+                        estimateText += ' (' + pendingWithEstimate + ' of ' + toDo + ' videos measured)';
                     }
                 }
                 document.getElementById('statsEstimate').textContent = estimateText;
@@ -1191,16 +1221,16 @@ the Free Software Foundation, either version 3 of the License, or
                 });
                 var diskEl = document.getElementById('statsPendingDisk');
                 var diskWrapper = document.getElementById('statsPendingDiskWrapper');
-                if (pending === 0) {
+                if (toDo === 0) {
                     diskEl.textContent = '0 MB';
-                    diskWrapper.title = 'Nothing pending.';
+                    diskWrapper.title = 'Nothing left to extract.';
                 } else if (sampleRuntime <= 0) {
                     diskEl.textContent = '?';
                     diskWrapper.title = 'No extracted video yet to base the estimate on.';
                 } else {
                     var rate = sampleBytes / sampleRuntime;
                     diskEl.textContent = '~' + formatDiskSize(rate * pendingRuntime) + (pendingWithoutRuntime > 0 ? ' (+' + pendingWithoutRuntime + ' of unknown length)' : '');
-                    diskWrapper.title = 'Runtime of the pending videos shown × ' + formatDiskSize(rate * 3600) + ' per hour of video, the average of the ' + sampleCount +
+                    diskWrapper.title = 'Runtime of the videos shown not extracted yet × ' + formatDiskSize(rate * 3600) + ' per hour of video, the average of the ' + sampleCount +
                         ' extracted video' + (sampleCount > 1 ? 's' : '') + '. Files extracted with another LED count or extraction logic can make it less accurate.';
                 }
 
@@ -1754,7 +1784,7 @@ the Free Software Foundation, either version 3 of the License, or
                     btnHtml = '<button data-mode="cancel" data-id="' + escapeHtml(videoId) + '" data-name="' + escapeHtml(videoName) + '" is="emby-button" class="emby-button raised button-cancel btnExtractVideo">Stop</button>';
                 } else if (isQueued) {
                     statusHtml = '<span class="material-icons" style="color:#a855f7;vertical-align:middle;font-size:1.2em;">schedule</span> Queued';
-                    btnHtml = '<button data-mode="cancel" data-id="' + escapeHtml(videoId) + '" data-name="' + escapeHtml(videoName) + '" is="emby-button" class="emby-button raised button-cancel btnExtractVideo">Stop</button>';
+                    btnHtml = '<button data-mode="cancel" data-id="' + escapeHtml(videoId) + '" data-name="' + escapeHtml(videoName) + '" is="emby-button" class="emby-button raised button-cancel btnExtractVideo" title="Remove from the extraction queue">Remove</button>';
                 } else {
                     var btnClass = isExtracted
                         ? 'emby-button raised button-delete btnExtractVideo'
@@ -1873,8 +1903,8 @@ the Free Software Foundation, either version 3 of the License, or
                         
                         renderVideoList();
                         startPolling();
-                        showToast('Extraction started for: ' + itemName);
-                        setTimeout(function() { pollProgress(); }, 500);
+                        showToast('Added at the top of the extraction queue: ' + itemName);
+                        setTimeout(function() { pollProgress(); loadQueue(); }, 500);
                     } else {
                         throw new Error('Failed to start extraction');
                     }
@@ -1898,7 +1928,8 @@ the Free Software Foundation, either version 3 of the License, or
                     });
 
                     if (response.ok) {
-                        showToast('Extraction stopped for: ' + itemName);
+                        showToast('Stopped or removed from the queue: ' + itemName);
+                        loadQueue();
                         
                         // Update status locally immediately
                         var video = allVideos.find(function(v) { return v.Id === itemId; });
@@ -1946,8 +1977,10 @@ the Free Software Foundation, either version 3 of the License, or
             }
 
             async function extractAllPending() {
-                const pending = allVideos.filter(function(v) { 
-                    return !v.ambilightStatus?.HasBinary && v.ambilightStatus?.ExtractionStatus !== 'failed';
+                // Failed videos are retried too; queued and running ones keep their place.
+                const pending = allVideos.filter(function(v) {
+                    var state = ambilightState(v);
+                    return state === 'pending' || state === 'failed';
                 });
 
                 if (pending.length === 0) {
@@ -1955,7 +1988,7 @@ the Free Software Foundation, either version 3 of the License, or
                     return;
                 }
 
-                if (!confirm('Extract ambilight data for ' + pending.length + ' videos? They will be processed sequentially in the background.')) {
+                if (!confirm('Add ' + pending.length + ' videos to the end of the extraction queue, in the configured priority order? You can reorder the queue afterwards.')) {
                     return;
                 }
 
@@ -1968,7 +2001,8 @@ the Free Software Foundation, either version 3 of the License, or
 
                     if (response.ok) {
                         const result = await response.json();
-                        showToast(result.Message || 'Extraction queue started');
+                        showToast(result.Message || 'Videos added to the extraction queue');
+                        loadQueue();
                         
                         // Start polling to track progress
                         startPolling();
@@ -1984,6 +2018,243 @@ the Free Software Foundation, either version 3 of the License, or
                 }
             }
             
+            // ===== Extraction queue =====
+            var queueData = null;
+            var queueTimer = null;
+
+            // Server UTC offset in ms, from an ISO time like 2026-11-30T17:44:00.123+01:00.
+            function serverOffsetMs(iso) {
+                var m = /([+-])(\d{2}):(\d{2})$/.exec(iso || '');
+                if (!m) return -new Date().getTimezoneOffset() * 60000;
+                var v = (parseInt(m[2], 10) * 60 + parseInt(m[3], 10)) * 60000;
+                return m[1] === '-' ? -v : v;
+            }
+
+            function parseHm(text) {
+                var m = /^(\d{1,2}):(\d{2})/.exec(text || '');
+                if (!m) return null;
+                var h = parseInt(m[1], 10), min = parseInt(m[2], 10);
+                return h < 24 && min < 60 ? (h * 60 + min) * 60000 : null;
+            }
+
+            // First time >= t (ms since epoch) inside the extraction window, in server time.
+            function nextWindowStart(t, q, offset) {
+                var start = parseHm(q.WindowStart), end = parseHm(q.WindowEnd);
+                if (!q.WindowEnabled || start == null || end == null || start === end) return t;
+                var local = t + offset;
+                var dayStart = Math.floor(local / 86400000) * 86400000;
+                var tod = local - dayStart;
+                var open = start < end ? (tod >= start && tod < end) : (tod >= start || tod < end);
+                if (open) return t;
+                var candidate = dayStart + start;
+                if (candidate <= local) candidate += 86400000;
+                return candidate - offset;
+            }
+
+            function estimateFor(itemId) {
+                var video = allVideos.find(function (v) { return v.Id === itemId; });
+                var status = video && video.ambilightStatus;
+                return status && status.EstimatedExtractionSeconds != null ? status.EstimatedExtractionSeconds : null;
+            }
+
+            // Estimated start and end of each video: running videos keep their slot until their
+            // remaining time is over; queued videos take the first free slot. Unknown durations make
+            // the times of that slot unknown from then on.
+            function computeQueueTimeline(q) {
+                var now = new Date(q.ServerTime).getTime();
+                var offset = serverOffsetMs(q.ServerTime);
+                var slots = [];
+                var running = (q.Running || []).map(function (r) {
+                    var est = estimateFor(r.ItemId);
+                    var remaining = null;
+                    if (est != null) {
+                        remaining = r.FramesTotal > 0 ? est * Math.max(0, 1 - r.FramesCurrent / r.FramesTotal) : est;
+                    }
+                    var end = remaining == null ? NaN : now + remaining * 1000;
+                    slots.push(end);
+                    return { item: r, start: r.StartedAt ? new Date(r.StartedAt).getTime() : NaN, end: end, duration: est };
+                });
+                while (slots.length < Math.max(1, q.MaxConcurrent || 1)) slots.push(now);
+
+                // Same rule as the server: when a slot frees up, the first video allowed to start
+                // then takes it (outside the window, only videos started by you); otherwise the slot
+                // waits for the window to open. The table keeps the queue order.
+                var times = {};
+                var remaining = (q.Queued || []).slice();
+                while (remaining.length > 0) {
+                    var best = -1;
+                    for (var i = 0; i < slots.length; i++) {
+                        if (!isNaN(slots[i]) && (best < 0 || slots[i] < slots[best])) best = i;
+                    }
+                    if (best < 0) break;
+                    var t = slots[best];
+                    var opensAt = nextWindowStart(t, q, offset);
+                    var index = opensAt === t ? 0 : remaining.findIndex(function (e) { return e.IgnoreWindow; });
+                    if (index < 0) {
+                        index = 0;
+                        t = opensAt;
+                    }
+                    var e = remaining.splice(index, 1)[0];
+                    var est = estimateFor(e.ItemId);
+                    var end = est == null ? NaN : t + est * 1000;
+                    times[e.ItemId] = { start: t, end: end };
+                    slots[best] = end;
+                }
+                var queued = (q.Queued || []).map(function (e) {
+                    var time = times[e.ItemId] || { start: NaN, end: NaN };
+                    return { item: e, start: time.start, end: time.end, duration: estimateFor(e.ItemId) };
+                });
+                return { running: running, queued: queued, offset: offset, now: now };
+            }
+
+            function formatServerTime(t, offset, now) {
+                if (isNaN(t)) return '?';
+                var d = new Date(t + offset), today = new Date(now + offset);
+                var days = Math.round((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())) / 86400000);
+                var hm = (d.getUTCHours() < 10 ? '0' : '') + d.getUTCHours() + ':' + (d.getUTCMinutes() < 10 ? '0' : '') + d.getUTCMinutes();
+                if (days === 0) return hm;
+                if (days === 1) return 'tomorrow ' + hm;
+                return (d.getUTCDate() < 10 ? '0' : '') + d.getUTCDate() + '/' + (d.getUTCMonth() < 9 ? '0' : '') + (d.getUTCMonth() + 1) + ' ' + hm;
+            }
+
+            function queueButton(action, id, icon, title, disabled) {
+                return '<button type="button" is="emby-button" class="paper-icon-button-light btnQueueAction" data-action="' + action + '" data-id="' + escapeHtml(id) + '" title="' + title + '"' +
+                    (disabled ? ' disabled style="opacity:0.3;"' : '') + '><span class="material-icons" style="font-size:1.2em;">' + icon + '</span></button>';
+            }
+
+            function renderQueue() {
+                var content = document.getElementById('queueContent');
+                var summary = document.getElementById('queueSummary');
+                var note = document.getElementById('queueWindowNote');
+                var q = queueData;
+                if (!q) {
+                    content.innerHTML = '<div class="fieldDescription">The queue could not be read.</div>';
+                    return;
+                }
+
+                var nRunning = (q.Running || []).length, nQueued = (q.Queued || []).length;
+                summary.textContent = '(' + nRunning + ' in progress, ' + nQueued + ' waiting)';
+                document.getElementById('btnClearQueue').style.display = nQueued > 0 ? '' : 'none';
+                note.textContent = q.WindowEnabled
+                    ? 'Extraction window: ' + q.WindowStart + '-' + q.WindowEnd + ' (server time), currently ' + (q.WindowOpen ? 'open' : 'closed') + '. Videos you start with their Extract button ignore it.'
+                    : '';
+                note.style.display = q.WindowEnabled ? '' : 'none';
+
+                if (nRunning + nQueued === 0) {
+                    content.innerHTML = '<div class="fieldDescription">Nothing in the queue. Use Extract on a video, or Extract All Pending.</div>';
+                    return;
+                }
+
+                var tl = computeQueueTimeline(q);
+                var html = '<table class="tblLibrary" style="width:100%;"><thead><tr><th style="width:2.5em;">#</th><th>Video</th><th>Status</th><th>Duration</th><th>Start</th><th>End</th><th style="width:13em;">Order</th></tr></thead><tbody>';
+                tl.running.forEach(function (r) {
+                    var pct = r.item.FramesTotal > 0 ? Math.floor(r.item.FramesCurrent * 100 / r.item.FramesTotal) + ' %' : 'starting';
+                    html += '<tr><td><span class="material-icons" style="color:#3b82f6;font-size:1.1em;animation:spin 2s linear infinite;">sync</span></td>' +
+                        '<td>' + escapeHtml(r.item.Name) + '</td><td>In progress (' + pct + ')</td>' +
+                        '<td>' + (r.duration != null ? formatDuration(r.duration) : '?') + '</td>' +
+                        '<td>' + formatServerTime(r.start, tl.offset, tl.now) + '</td><td>' + formatServerTime(r.end, tl.offset, tl.now) + '</td>' +
+                        '<td>' + queueButton('stop', r.item.ItemId, 'stop', 'Stop this extraction', false) + '</td></tr>';
+                });
+                var last = tl.queued.length - 1;
+                tl.queued.forEach(function (e, i) {
+                    var waiting = e.item.IgnoreWindow ? 'Queued (started by you)'
+                        : (q.WindowEnabled && !q.WindowOpen ? 'Queued, waits for the window' : 'Queued');
+                    html += '<tr><td>' + (i + 1) + '</td><td>' + escapeHtml(e.item.Name) + '</td><td>' + waiting + '</td>' +
+                        '<td>' + (e.duration != null ? formatDuration(e.duration) : '?') + '</td>' +
+                        '<td>' + formatServerTime(e.start, tl.offset, tl.now) + '</td><td>' + formatServerTime(e.end, tl.offset, tl.now) + '</td><td style="white-space:nowrap;">' +
+                        queueButton('top', e.item.ItemId, 'vertical_align_top', 'Move to the top', i === 0) +
+                        queueButton('up', e.item.ItemId, 'arrow_upward', 'Move up', i === 0) +
+                        queueButton('down', e.item.ItemId, 'arrow_downward', 'Move down', i === last) +
+                        queueButton('bottom', e.item.ItemId, 'vertical_align_bottom', 'Move to the bottom', i === last) +
+                        queueButton('remove', e.item.ItemId, 'close', 'Remove from the queue', false) +
+                        '</td></tr>';
+                });
+                html += '</tbody></table>';
+                content.innerHTML = html;
+            }
+
+            function loadQueue() {
+                return ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('Ambilight/Queue'), dataType: 'json' }).then(function (q) {
+                    queueData = q;
+                    // Keep the list in step with the queue, and follow the progress of these videos.
+                    var inQueue = {};
+                    (q.Running || []).forEach(function (r) { inQueue[r.ItemId] = 'extracting'; });
+                    (q.Queued || []).forEach(function (e) { inQueue[e.ItemId] = 'queued'; });
+                    var changed = false;
+                    allVideos.forEach(function (v) {
+                        var status = v.ambilightStatus || (v.ambilightStatus = {});
+                        var wanted = inQueue[v.Id];
+                        if (wanted && status.ExtractionStatus !== wanted) {
+                            status.ExtractionStatus = wanted;
+                            changed = true;
+                        } else if (!wanted && (status.ExtractionStatus === 'queued' || status.ExtractionStatus === 'extracting')) {
+                            extractingIds[v.Id] = true; // fetch its final status
+                            changed = true;
+                        }
+                        if (wanted === 'extracting') {
+                            extractingIds[v.Id] = true;
+                        }
+                    });
+                    if (Object.keys(extractingIds).length > 0) {
+                        startPolling();
+                    }
+                    if (changed) {
+                        renderVideoList();
+                    }
+                    renderQueue();
+                }).catch(function () {
+                    queueData = null;
+                    renderQueue();
+                });
+            }
+
+            function startQueueRefresh() {
+                if (queueTimer) return;
+                queueTimer = setInterval(loadQueue, 10000);
+            }
+
+            function stopQueueRefresh() {
+                if (queueTimer) {
+                    clearInterval(queueTimer);
+                    queueTimer = null;
+                }
+            }
+
+            function queueAction(action, id) {
+                var q = queueData;
+                var index = q ? (q.Queued || []).findIndex(function (e) { return e.ItemId === id; }) : -1;
+                var request;
+                if (action === 'remove') {
+                    request = ApiClient.ajax({ type: 'DELETE', url: ApiClient.getUrl('Ambilight/Queue/' + id) });
+                } else if (action === 'stop') {
+                    request = fetch('/Ambilight/Extract/' + id + '/Cancel', { method: 'POST', credentials: 'include' });
+                } else {
+                    var count = q ? (q.Queued || []).length : 0;
+                    var position = action === 'top' ? 0 : action === 'bottom' ? count - 1 : action === 'up' ? index - 1 : index + 1;
+                    request = ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('Ambilight/Queue/' + id + '/Move', { position: Math.max(0, position) }) });
+                }
+                Promise.resolve(request).then(loadQueue).catch(function () {
+                    showToast('Could not change the queue');
+                    loadQueue();
+                });
+            }
+
+            document.getElementById('queueContent').addEventListener('click', function (e) {
+                var button = e.target.closest('.btnQueueAction');
+                if (button && !button.disabled) {
+                    button.disabled = true;
+                    queueAction(button.getAttribute('data-action'), button.getAttribute('data-id'));
+                }
+            });
+
+            document.getElementById('btnClearQueue').addEventListener('click', function () {
+                if (!confirm('Remove every waiting video from the extraction queue? Extractions in progress continue.')) return;
+                ApiClient.ajax({ type: 'DELETE', url: ApiClient.getUrl('Ambilight/Queue'), dataType: 'json' }).then(function (r) {
+                    showToast((r && r.Message) || 'Queue cleared');
+                    loadQueue();
+                }).catch(function () { showToast('Could not clear the queue'); });
+            });
+
             function startPolling() {
                 if (pollingInterval) return;
                 console.log('[Ambilight] Starting progress polling');
@@ -2036,7 +2307,7 @@ the Free Software Foundation, either version 3 of the License, or
                                 'Status:', status.ExtractionStatus);
                             
                             // Check if extraction is complete or failed
-                            if (status.ExtractionStatus === 'completed' || status.ExtractionStatus === 'failed') {
+                            if (status.ExtractionStatus !== 'extracting' && status.ExtractionStatus !== 'queued') {
                                 completed.push(videoId);
                             }
                         }
